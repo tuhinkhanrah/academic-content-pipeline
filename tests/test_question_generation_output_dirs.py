@@ -1,14 +1,23 @@
+import hashlib
+import json
+import os
 import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
-from run_path_mirrored_question_generation import build_output_dir, main as question_batch_main
+from run_path_mirrored_question_generation import (
+    build_output_dir,
+    build_output_prefix,
+    main as question_batch_main,
+)
 from run_path_mirrored_tutorial import main as tutorial_batch_main
 from academic_content_pipeline.content_processors import (
     QuestionGenerator,
@@ -16,10 +25,34 @@ from academic_content_pipeline.content_processors import (
     build_tutorial_language_instruction,
 )
 from academic_content_pipeline.mistral_ocr import MistralOCREngine, OCRResult
+from academic_content_pipeline.moodle_categories import build_category_path
+import academic_content_pipeline.unified_pipeline as unified_pipeline
 from academic_content_pipeline.unified_pipeline import main as pipeline_main
 
 
 class QuestionGenerationOutputDirTests(unittest.TestCase):
+    def test_mirrored_generation_can_select_one_source_file(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source_root = root / "source"
+            source_root.mkdir()
+            (source_root / "one.md").write_text("# One", encoding="utf-8")
+            (source_root / "two.md").write_text("# Two", encoding="utf-8")
+            output = StringIO()
+            with redirect_stdout(output):
+                result = question_batch_main([
+                    "--source-root", str(source_root), "--output-root", str(root / "output"),
+                    "--source-file", "one.md", "--dry-run",
+                ])
+            self.assertEqual(result, 0)
+            self.assertIn(str(source_root / "one.md"), output.getvalue())
+            self.assertNotIn(str(source_root / "two.md"), output.getvalue())
+            with self.assertRaises(SystemExit):
+                question_batch_main([
+                    "--source-root", str(source_root), "--output-root", str(root / "output"),
+                    "--source-file", "../outside.md",
+                ])
+
     def test_question_generation_without_top_category(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
@@ -80,6 +113,313 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
                 "$module$/top/Bank/chapter/english_bengali",
             )
 
+    def test_question_generator_resumes_using_embedded_spec(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source = root / "chapter.md"
+            source_text = "# Chapter\nChapter content."
+            source.write_text(source_text, encoding="utf-8")
+            output_dir = root / "output"
+            output_dir.mkdir()
+            old_spec = (
+                "exam_name: NEET UG\n"
+                "total_questions: 1\n"
+                "question_types:\n"
+                "  mode: adaptive\n"
+                "  types:\n"
+                "  - type: standard_mcq\n"
+                "    weight: 1.0\n"
+            )
+            new_spec = root / "new-spec.yaml"
+            new_spec.write_text(
+                old_spec.replace("NEET UG", "Updated Exam").replace(
+                    "total_questions: 1", "total_questions: 2"
+                ),
+                encoding="utf-8",
+            )
+            embedded_spec = {"format": "yaml", "content": old_spec}
+            manifest = output_dir / "chapter_neet_ug_english_question_types.json"
+            manifest.write_text(
+                json.dumps({
+                    "status": "in_progress",
+                    "grading_contract_version": "moodle-grading-v6",
+                    "target_questions": 1,
+                    "allocated_questions": 1,
+                    "question_types": [{"type": "standard_mcq", "count": 1}],
+                    "files": ["chapter_neet_ug_english_standard_mcq.xml"],
+                    "completed_files": [],
+                    "output_integrity": {},
+                    "languages": ["english"],
+                    "translate_to": [],
+                    "spec_sha256": hashlib.sha256(old_spec.encode()).hexdigest(),
+                    "source_sha256": hashlib.sha256(source_text.encode()).hexdigest(),
+                    "spec": embedded_spec,
+                }),
+                encoding="utf-8",
+            )
+            calls = []
+            communicator = SimpleNamespace(
+                generate=lambda **kwargs: (
+                    calls.append(kwargs)
+                    or '<quiz><question type="multichoice"><name><text>One</text></name></question></quiz>'
+                )
+            )
+            generator = QuestionGenerator(
+                communicator=communicator,
+                ocr_engine=object(),
+                languages=["english"],
+                spec_path=new_spec,
+                adaptive_spec_manifest_path=manifest,
+                separate_by_question_type=True,
+                source_root=root,
+            )
+
+            generator.process_file(source, output_dir)
+
+            saved_manifest = json.loads(manifest.read_text(encoding="utf-8"))
+            self.assertEqual(saved_manifest["spec"], embedded_spec)
+            self.assertEqual(saved_manifest["target_questions"], 1)
+            self.assertEqual(len(calls), 1)
+            self.assertTrue(
+                (output_dir / "chapter_neet_ug_english_standard_mcq.xml").is_file()
+            )
+
+    def test_adaptive_generation_embeds_spec_in_checkpoint(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source = root / "chapter.md"
+            source.write_text("# Chapter\nChapter content.", encoding="utf-8")
+            spec = root / "spec.yaml"
+            spec_content = (
+                "exam_name: NEET UG\n"
+                "total_questions: 1\n"
+                "question_types:\n"
+                "  mode: adaptive\n"
+                "  types:\n"
+                "  - type: standard_mcq\n"
+                "    weight: 1.0\n"
+            )
+            spec.write_text(spec_content, encoding="utf-8")
+            xml = (
+                '<quiz><question type="multichoice"><name><text>One</text></name>'
+                "</question></quiz>"
+            )
+            calls = []
+
+            def generate(**kwargs):
+                calls.append(kwargs)
+                if "plan question types" in kwargs["purpose"]:
+                    return '{"allocations":[{"type":"standard_mcq","count":1}]}'
+                return xml
+
+            generator = QuestionGenerator(
+                communicator=SimpleNamespace(generate=generate),
+                ocr_engine=object(),
+                languages=["english"],
+                spec_path=spec,
+                separate_by_question_type=True,
+                source_root=root,
+            )
+
+            generator.process_file(source, root / "output")
+
+            manifest = json.loads(
+                (root / "output" / "chapter_neet_ug_english_question_types.json")
+                .read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                manifest["spec"],
+                {"format": "yaml", "content": spec_content},
+            )
+            self.assertEqual(len(calls), 2)
+
+    def test_large_question_type_chunks_resume_and_preserve_invalid_xml(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source = root / "chapter.md"
+            source.write_text("# Chapter\nContent.", encoding="utf-8")
+            spec = root / "spec.yaml"
+            spec.write_text(
+                "exam_name: Test\n"
+                "total_questions: 61\n"
+                "question_types:\n"
+                "  mode: exact\n"
+                "  types:\n"
+                "  - type: standard_mcq\n"
+                "    count: 61\n",
+                encoding="utf-8",
+            )
+
+            def quiz(count, offset):
+                questions = "".join(
+                    "<question type=\"multichoice\">"
+                    f"<name><text>Question {index}</text></name>"
+                    "</question>"
+                    for index in range(offset, offset + count)
+                )
+                return f"<quiz>{questions}</quiz>"
+
+            first_attempt_calls = []
+
+            def fail_second_chunk(**kwargs):
+                first_attempt_calls.append(kwargs)
+                if len(first_attempt_calls) == 1:
+                    return quiz(40, 1)
+                return (
+                    "<quiz><question type=\"multichoice\"><name>"
+                    "<text>Broken & question</text></name></question></quiz>"
+                )
+
+            options = dict(
+                ocr_engine=object(),
+                languages=["english"],
+                spec_path=spec,
+                separate_by_question_type=True,
+                split_large_question_types=True,
+                question_type_chunk_size=40,
+                source_root=root,
+            )
+            output_dir = root / "output"
+            with self.assertRaisesRegex(
+                ValueError, "Failed artifact saved to"
+            ):
+                QuestionGenerator(
+                    communicator=SimpleNamespace(generate=fail_second_chunk),
+                    **options,
+                ).process_file(source, output_dir)
+
+            self.assertEqual(len(first_attempt_calls), 2)
+            self.assertIn(
+                "Exact total question count (required): 40",
+                first_attempt_calls[0]["contents"].text,
+            )
+            self.assertIn(
+                "Exact total question count (required): 21",
+                first_attempt_calls[1]["contents"].text,
+            )
+            chunk_files = sorted(
+                (output_dir / ".question_type_chunks").rglob("*.xml")
+            )
+            self.assertEqual(len(chunk_files), 1)
+            self.assertIn("part_001", chunk_files[0].name)
+            failed_files = list((output_dir / ".failed").glob("*_failed_*.xml"))
+            self.assertEqual(len(failed_files), 1)
+            self.assertIn("Broken & question", failed_files[0].read_text(encoding="utf-8"))
+
+            retry_calls = []
+
+            def finish_second_chunk(**kwargs):
+                retry_calls.append(kwargs)
+                return quiz(21, 41)
+
+            paths = QuestionGenerator(
+                communicator=SimpleNamespace(generate=finish_second_chunk),
+                **options,
+            ).process_file(source, output_dir)
+            final_xml = next(path for path in paths if path.name.endswith("standard_mcq.xml"))
+            questions = [
+                node for node in ET.parse(final_xml).getroot()
+                if node.tag == "question" and node.get("type") != "category"
+            ]
+            self.assertEqual(len(questions), 61)
+            self.assertEqual(len(retry_calls), 1)
+            self.assertFalse((output_dir / ".question_type_chunks").exists())
+            self.assertTrue(failed_files[0].is_file())
+
+    def test_question_type_chunking_is_opt_in(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source = root / "chapter.md"
+            source.write_text("# Chapter", encoding="utf-8")
+            spec = root / "spec.yaml"
+            spec.write_text(
+                "exam_name: Test\n"
+                "total_questions: 41\n"
+                "question_types:\n"
+                "  mode: exact\n"
+                "  types:\n"
+                "  - type: standard_mcq\n"
+                "    count: 41\n",
+                encoding="utf-8",
+            )
+            calls = []
+
+            def generate(**kwargs):
+                calls.append(kwargs)
+                questions = "".join(
+                    '<question type="multichoice"><name><text>Q</text></name></question>'
+                    for _ in range(41)
+                )
+                return f"<quiz>{questions}</quiz>"
+
+            output_dir = root / "output"
+            QuestionGenerator(
+                communicator=SimpleNamespace(generate=generate),
+                ocr_engine=object(),
+                languages=["english"],
+                spec_path=spec,
+                separate_by_question_type=True,
+                source_root=root,
+            ).process_file(source, output_dir)
+
+            self.assertEqual(len(calls), 1)
+            self.assertFalse((output_dir / ".question_type_chunks").exists())
+
+    def test_unified_cli_accepts_embedded_checkpoint_without_spec_path(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source = root / "chapter.md"
+            source.write_text("# Chapter", encoding="utf-8")
+            checkpoint = root / "chapter_question_types.json"
+            checkpoint.write_text("{}", encoding="utf-8")
+            captured = {}
+
+            class Generator:
+                def __init__(self, **kwargs):
+                    captured.update(kwargs)
+
+                def process_file(self, *args, **kwargs):
+                    captured["processed"] = True
+
+            argv = [
+                "unified_pipeline",
+                "agent",
+                "generate-questions",
+                "--input-file", str(source),
+                "--output-dir", str(root / "output"),
+                "--source-root", str(root),
+                "--adaptive-spec-manifest", str(checkpoint),
+                "--separate-by-question-type",
+                "--split-large-question-types",
+                "--question-type-chunk-size", "40",
+            ]
+            with patch.dict(
+                os.environ,
+                {"GEMINI_API_KEY": "test", "MISTRAL_API_KEY": "test"},
+            ), patch("sys.argv", argv), patch.object(
+                unified_pipeline,
+                "setup_logger",
+            ), patch.object(
+                unified_pipeline,
+                "build_communicator",
+                return_value=object(),
+            ), patch.object(
+                unified_pipeline,
+                "MistralOCREngine",
+                return_value=SimpleNamespace(log_cache_summary=lambda: None),
+            ), patch.object(
+                unified_pipeline,
+                "QuestionGenerator",
+                Generator,
+            ):
+                unified_pipeline.main()
+
+            self.assertIsNone(captured["spec_path"])
+            self.assertEqual(captured["adaptive_spec_manifest_path"], checkpoint)
+            self.assertTrue(captured["split_large_question_types"])
+            self.assertEqual(captured["question_type_chunk_size"], 40)
+            self.assertTrue(captured["processed"])
+
     def test_split_and_translated_outputs_have_language_specific_categories(self):
         xml = (
             '<quiz><question type="multichoice"><name><text>One</text></name></question>'
@@ -131,6 +471,190 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
             Path("output") / "neet_ug" / "ncert" / "class11" / "biology" / "kebo1dd" / "kebo101",
             build_output_dir(source_root, input_path, Path("output")),
         )
+
+    def test_subtree_run_rebuilds_only_its_combined_xml_scope(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source_root = root / "source"
+            source = (
+                source_root
+                / "neet-ug"
+                / "ncert"
+                / "class12"
+                / "biology"
+                / "chapter.md"
+            )
+            source.parent.mkdir(parents=True)
+            source.write_text("# Chapter", encoding="utf-8")
+            output_root = root / "output"
+            output_dir = build_output_dir(source_root, source, output_root)
+            output_dir.mkdir(parents=True)
+            prefix = build_output_prefix(source, "neet_ug", "english")
+            category = build_category_path(
+                "chapterwise-question-bank",
+                source_root,
+                source,
+                ["english"],
+            )
+            quiz = ET.Element("quiz")
+            marker = ET.SubElement(quiz, "question", type="category")
+            ET.SubElement(ET.SubElement(marker, "category"), "text").text = category
+            ET.SubElement(quiz, "question", type="multichoice")
+            ET.ElementTree(quiz).write(
+                output_dir / f"{prefix}.xml",
+                encoding="utf-8",
+                xml_declaration=True,
+            )
+
+            with patch(
+                "run_path_mirrored_question_generation.rebuild_mirrored_combined_xml"
+            ) as rebuild:
+                self.assertEqual(
+                    question_batch_main([
+                        "--source-root", str(source_root),
+                        "--subtree", "neet-ug/ncert/class12",
+                        "--output-root", str(output_root),
+                        "--top-category", "chapterwise-question-bank",
+                        "--rebuild-combined-xml",
+                    ]),
+                    0,
+                )
+
+            rebuild.assert_called_once_with(
+                output_root / "neet-ug" / "ncert" / "class12"
+            )
+
+    def test_verbose_logs_arguments_and_selected_spec_before_checkpoint_validation(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source_root = root / "source"
+            source = source_root / "neet_ug" / "biology" / "chapter.md"
+            source.parent.mkdir(parents=True)
+            source.write_text("# Chapter", encoding="utf-8")
+            output_root = root / "output"
+            output_dir = build_output_dir(source_root, source, output_root)
+            output_dir.mkdir(parents=True)
+            spec = root / "spec.yaml"
+            spec.write_text(
+                "exam_name: NEET UG\nquestion_types:\n  mode: adaptive\n",
+                encoding="utf-8",
+            )
+            output = StringIO()
+
+            with patch(
+                "run_path_mirrored_question_generation.has_valid_adaptive_output_manifest",
+                side_effect=ValueError("checkpoint mismatch"),
+            ), redirect_stdout(output):
+                with self.assertRaisesRegex(ValueError, "checkpoint mismatch"):
+                    question_batch_main([
+                        "--source-root", str(source_root),
+                        "--output-root", str(output_root),
+                        "--spec", str(spec),
+                        "--separate-by-question-type",
+                        "--verbose",
+                    ])
+
+            logged = output.getvalue()
+            self.assertIn("Arguments:", logged)
+            self.assertIn("  verbose=True", logged)
+            self.assertIn(f"effective_spec={spec.resolve()}", logged)
+            self.assertLess(
+                logged.index("Arguments:"),
+                logged.index("effective_spec="),
+            )
+
+    def test_mirrored_resume_uses_embedded_spec_unless_forced(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source_root = root / "source"
+            source = source_root / "neet_ug" / "biology" / "lebo101.md"
+            source.parent.mkdir(parents=True)
+            source_text = "# Chapter\nChapter content."
+            source.write_text(source_text, encoding="utf-8")
+            output_root = root / "output"
+            output_dir = build_output_dir(source_root, source, output_root)
+            output_dir.mkdir(parents=True)
+            old_spec = (
+                "exam_name: NEET UG\n"
+                "total_questions: 1\n"
+                "question_types:\n"
+                "  mode: adaptive\n"
+                "  types:\n"
+                "  - type: standard_mcq\n"
+                "    weight: 1.0\n"
+            )
+            new_spec = root / "new-spec.yaml"
+            new_spec.write_text(
+                old_spec.replace("NEET UG", "Updated Exam").replace(
+                    "total_questions: 1", "total_questions: 2"
+                ),
+                encoding="utf-8",
+            )
+            manifest = output_dir / "lebo101_neet_ug_english_question_types.json"
+            manifest.write_text(
+                json.dumps({
+                    "status": "in_progress",
+                    "target_questions": 1,
+                    "allocated_questions": 1,
+                    "question_types": [{"type": "standard_mcq", "count": 1}],
+                    "files": ["lebo101_neet_ug_english_standard_mcq.xml"],
+                    "completed_files": [],
+                    "output_integrity": {},
+                    "languages": ["english"],
+                    "translate_to": [],
+                    "spec_sha256": hashlib.sha256(old_spec.encode()).hexdigest(),
+                    "source_sha256": hashlib.sha256(source_text.encode()).hexdigest(),
+                    "spec": {"format": "yaml", "content": old_spec},
+                }),
+                encoding="utf-8",
+            )
+            base_args = [
+                "--source-root", str(source_root),
+                "--output-root", str(output_root),
+                "--spec", str(new_spec),
+                "--separate-by-question-type",
+                "--split-large-question-types",
+                "--question-type-chunk-size", "40",
+            ]
+
+            with patch(
+                "run_path_mirrored_question_generation.execute_command",
+                return_value=0,
+            ) as execute, patch(
+                "run_path_mirrored_question_generation.rebuild_mirrored_combined_xml"
+            ):
+                self.assertEqual(question_batch_main(base_args), 0)
+                resume_command = execute.call_args.args[0]
+                self.assertIn("--adaptive-spec-manifest", resume_command)
+                self.assertIn(str(manifest), resume_command)
+                self.assertNotIn(str(new_spec), resume_command)
+                self.assertIn("--split-large-question-types", resume_command)
+                self.assertEqual(
+                    resume_command[
+                        resume_command.index("--question-type-chunk-size") + 1
+                    ],
+                    "40",
+                )
+
+                self.assertEqual(question_batch_main([*base_args, "--force"]), 0)
+                forced_command = execute.call_args.args[0]
+                self.assertIn("--force", forced_command)
+                self.assertNotIn("--adaptive-spec-manifest", forced_command)
+                self.assertIn(str(new_spec), forced_command)
+
+                missing_spec = root / "missing-spec.yaml"
+                no_new_spec_args = list(base_args)
+                no_new_spec_args[no_new_spec_args.index(str(new_spec))] = str(
+                    missing_spec
+                )
+                self.assertEqual(
+                    question_batch_main([*no_new_spec_args, "--force"]),
+                    0,
+                )
+                fallback_command = execute.call_args.args[0]
+                self.assertIn("--force", fallback_command)
+                self.assertIn("--adaptive-spec-manifest", fallback_command)
+                self.assertNotIn(str(missing_spec), fallback_command)
 
     def test_non_chapter_inputs_keep_the_mirrored_parent_directory(self):
         source_root = Path("source")

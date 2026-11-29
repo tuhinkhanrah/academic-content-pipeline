@@ -279,7 +279,7 @@ class ExamPaperTemplateTests(unittest.TestCase):
         for batch_path in batch_paths:
             with self.subTest(batch=batch_path.parent.name):
                 batch_spec = _read_spec(batch_path)
-                self.assertEqual(batch_spec["test_count"], 100)
+                self.assertEqual(batch_spec["test_count"], 50)
                 papers = runner._resolve_papers(batch_path, batch_spec)
                 self.assertEqual(len(papers), len(batch_spec["papers"]))
 

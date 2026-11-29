@@ -264,13 +264,13 @@ class MoodleCategoryTests(unittest.TestCase):
                 self.assertEqual(run_path_mirrored_extraction.main([
                     "--source-root", str(source_root), "--subtree", str(subtree),
                     "--output-root", str(output_root), "--top-category", "Bank",
-                    "--batch-size", "1", "--resume",
+                    "--batch-size", "1", "--resume", "--rebuild-combined-xml",
                 ]), 0)
             mock_execute.assert_called_once()
             self.assertFalse(resumed.communicator.calls)
             self.assertEqual(xml.read_bytes(), before)
             combined = ET.parse(
-                output_root / combined_name_for_directory(output_root)
+                output_dir / combined_name_for_directory(output_dir)
             ).getroot()
             self.assertEqual(
                 combined[0].findtext("category/text"),

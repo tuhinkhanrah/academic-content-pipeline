@@ -38,6 +38,150 @@ The package also installs the shorter entry point:
 academic-content-pipeline <mode-or-task> [task] [options]
 ```
 
+## Shared chapter sources and offline index
+
+`generate-tutorial`, `generate-questions`, and their path-mirrored runners now
+accept chapter-syllabus YAML as well as existing PDF/Markdown sources. YAML is
+validated and normalized to Markdown internally; generation, output names,
+question types/marks, and existing checkpoint handling remain in the same
+pipeline. Unrelated YAML paper/spec templates are not chapter inputs.
+See the [source schema](../competitive-exams-chapters/README.md). Replace and
+review the explicitly marked dummy syllabi before generating real exam content.
+Title-only chapter sources have `placeholder: true` and an empty `topics` list;
+these must be completed and reviewed before generating tutorials or questions.
+AI generation still requires the credentials above.
+
+The separate index command is **offline** and needs no API credentials:
+
+```bash
+PYTHONPATH=src python -m academic_content_pipeline.chapter_index \
+  --source-root ../competitive-exams-chapters \
+  --output-root ../competitive-exams-chapters-moodle \
+  --language english \
+  --language english,bengali \
+  --language english,hindi \
+  --output ../competitive-exams-chapters-moodle/chapter-index.review.json
+```
+
+Use `--exam`, `--class-level`, or `--subject` for a bounded inventory. Output must
+be a new file, outside the source repository; compare a new snapshot with the
+previous one rather than overwriting reviewed metadata. Roots are explicit and
+must be separate, existing, non-nested directories.
+
+The version-1 `chapter-index` JSON contains stable scoped chapter identities,
+titles, ordering, source-relative references/checksums, and each requested
+language variant's tutorial/question assets, actual/target counts, missing
+planned files and readiness issues. For NEET PDFs, titles come only from the
+existing one-to-one mapped `markdown/<code>.md`, never from the NCERT code or a
+new OCR call. The first top-level heading after a standalone chapter/unit-number
+label is the title candidate; later OCR-promoted example/summary headings are
+not competing titles. Missing headings and inferred title accuracy need review. The numeric
+NCERT filename suffix supplies a sorting weight (e.g. 101 before 201), not a
+claim about printed chapter numbering. YAML supplies explicit titles/order.
+When a subject has a `chapter-order.yaml`, the index requires every chapter ID
+exactly once and uses that sequence instead of inferred filename weights. It
+records the order file's relative path and SHA-256; rebuild the index and
+proposals after editing the ordering.
+
+New successful tutorial/question generation writes `<artifact>.source.json`
+provenance sidecars. HTML-engine PDF generation records both the saved HTML and
+PDF. The index checks source/content hashes, planned/completed question files,
+saved XML checksums/category markers and actual question counts. Legacy assets
+without sidecars remain visible but explicitly source-unverified: indexing does
+not fabricate historical provenance or regenerate them. Indexing currently
+requires the split question-type manifest (`*_question_types.json`); non-split
+outputs are reported as missing that inventory, not silently declared complete.
+Requested question counts are informational; completed, verified XML may
+contain a different actual count.
+Standalone translation and HTML re-render commands do not backfill sidecars.
+
+This is structural/integrity preflight, not validation of syllabus completeness,
+HTML image/formula rendering, Moodle question semantics, or negative marking.
+The [course proposal generator](../bosonance-moodle-site/scripts/course-template-generator/README.md)
+consumes this index; it does not duplicate PDF/YAML discovery.
+
+### NCERT Exemplar crosswalk
+
+The reviewed
+[source crosswalk](../competitive-exams-chapters/ncert-exemplar-crosswalk.yaml)
+maps all 81 PDFs currently under `neet-ug/ncert` to the Exemplar chapter
+identities in `question-papers-vault/ncert-exemplar-question-bank`.
+It records 81 matched chapter associations, including the Class 11 and Class 12
+p-block NEET supplements, and 16 explicitly unmapped Exemplar chapters.
+The source set may supplement newer textbooks with old NCERT material required
+by NEET. Regenerate the resolved map and index to include the Class 12 mapping.
+
+Resolve and verify it offline:
+
+```bash
+PYTHONPATH=src python -m academic_content_pipeline.exemplar_crosswalk \
+  --crosswalk ../competitive-exams-chapters/ncert-exemplar-crosswalk.yaml \
+  --chapter-root ../competitive-exams-chapters \
+  --exemplar-root ../question-papers-vault/ncert-exemplar-question-bank \
+  --output ../competitive-exams-chapters-moodle/ncert-exemplar-map.review.json
+```
+
+This command requires the existing `pdftotext` executable (Poppler). It reads
+embedded PDF text locally, not OCR or AI. It validates scoped identities,
+same-class/subject associations, unique assignments and complete accounting of
+all chapter/Exemplar source files. Source paths and SHA-256 hashes are derived
+automatically. Missing title evidence downgrades an association to review-required;
+title text alone never overrides a stored edition review decision.
+The output is deterministic, contains no machine-specific absolute paths and
+must be a new file outside both source repositories.
+
+The supplied associations were individually reviewed; this resolver checks
+their integrity/evidence rather than automatically guessing mappings. Typography,
+line wrapping, punctuation and inserted unit numbers are normalized for title
+evidence. Explicit aliases cover Measurement/Measurements, System/Systems and
+Principle/Principles. The d-/f-block Exemplar title was also visually checked:
+its existing OCR Markdown incorrectly names alpha/beta blocks, so the PDF is
+the authority; no generated artifact was rewritten.
+
+The resulting map records chapter association, not question-level syllabus
+approval. It deliberately does not compare question counts or redefine grades.
+Review-required associations must not be automatically used for apply.
+Source-set/language boundaries and the Class 11 mock rule remain unchanged
+(Exemplar quizzes are chapter-level, not full-length mocks).
+
+### Include Exemplar quiz inventories in the chapter index
+
+```bash
+PYTHONPATH=src python -m academic_content_pipeline.chapter_index \
+  --source-root ../competitive-exams-chapters \
+  --output-root ../competitive-exams-chapters-moodle \
+  --exemplar-map ../competitive-exams-chapters-moodle/ncert-exemplar-map.json \
+  --exemplar-source-root ../question-papers-vault/ncert-exemplar-question-bank \
+  --exemplar-output-root ../question-papers-vault-moodle/ncert-exemplar-question-bank \
+  --language english --language english,bengali --language english,hindi \
+  --output ../competitive-exams-chapters-moodle/chapter-index-exemplar.review.json
+```
+
+Provide all three Exemplar arguments together; all four source/artifact roots
+must be separate existing non-nested directories. Without them, previous
+chapter-only indexing remains unchanged. Write a new snapshot, never overwrite.
+
+For each NEET chapter/language, `variants[].exemplar` contains mapped source
+identities/PDF hashes, final XML hashes/actual counts, extraction checkpoint
+references/hashes, per-file readiness and issues. Matching checks include
+chapter-map source hashes, Exemplar source hashes, completed extraction status,
+language/exam/category identity, final XML checksums and structure. Missing,
+stale, unmapped or review-required material remains explicit; it does not
+silently become a deployable quiz. Different counts across languages are allowed.
+
+When the approved map's chapter path/hash matches the current PDF, its reviewed
+title becomes the index's display title (`title_origin:
+reviewed-exemplar-crosswalk`). This resolves OCR heading/cover-page ambiguity
+without changing source IDs, running OCR/AI, or editing generated tutorials.
+
+[`chapter-index-exemplar.json`](../competitive-exams-chapters-moodle/chapter-index-exemplar.json)
+is an older integration snapshot of 80 `ncert` chapters. Rebuild it to include
+the Class 12 p-block mapping and check current language-specific readiness.
+`ncert-old` is not automatically assigned the `ncert` crosswalk; it remains
+explicitly unmapped until separately mapped. No Exemplar source/XML files are
+copied or rewritten, and generated question types/grades remain authoritative.
+The course generator consumes these inventories as separate chapter quizzes.
+
 ## Communication modes
 
 The mode determines how the pipeline sends requests to an AI provider.
@@ -92,7 +236,7 @@ Specify exactly one input source: `--input-file` or `--input-dir`.
 
 ### `generate-questions`
 
-Generate practice questions from chapter PDF or Markdown sources.
+Generate practice questions from chapter PDF, Markdown, or chapter-syllabus YAML.
 
 ```bash
 python -m academic_content_pipeline.unified_pipeline agent generate-questions \
@@ -107,8 +251,8 @@ Specify exactly one source: `--input-file` or `--input-dir`.
 
 | Option | Purpose | Default |
 |---|---|---|
-| `--input-file PATH` | Generate from one PDF or Markdown source. | None |
-| `--input-dir PATH` | Generate from PDF/Markdown sources below a directory. | None |
+| `--input-file PATH` | Generate from one PDF, Markdown or chapter-syllabus YAML source. | None |
+| `--input-dir PATH` | Generate from PDF/Markdown/chapter-syllabus YAML sources below a directory. | None |
 | `--spec PATH` | Optional YAML paper or chapter spec used for formal structure and question allocation. | None |
 | `--page-range START END` | Limit chapter PDF processing to an inclusive 1-based page range. | All pages |
 | `--num-questions COUNT` | Target number of questions synthesized per source. | `5` |
@@ -164,8 +308,8 @@ python -m academic_content_pipeline.unified_pipeline agent generate-tutorial \
 
 | Option | Purpose | Default |
 |---|---|---|
-| `--input-file PATH` | Use one PDF or Markdown source. | None |
-| `--input-dir PATH` | Process PDF/Markdown or HTML inputs below a directory. | None |
+| `--input-file PATH` | Use one PDF, Markdown or chapter-syllabus YAML source. | None |
+| `--input-dir PATH` | Process chapter PDF/Markdown/YAML, or HTML with `--render-pdf`. | None |
 | `--page-range START END` | Limit chapter PDF processing to an inclusive 1-based page range. | All pages |
 | `--title TEXT` | Set the tutorial title. | None |
 | `--generate-pdf` | Render the generated tutorial to PDF. | False |
@@ -294,7 +438,7 @@ other resume settings.
 | Option | Purpose | Default |
 |---|---|---|
 | `--source-root PATH` | Required root containing source PDFs. | None |
-| `--subtree PATH` | Existing directory inside `--source-root`; limits discovery and repair but not category/output-root mirroring. | Whole source root |
+| `--subtree PATH` | Existing directory inside `--source-root`; limits discovery and repair, and scopes combined rebuilding when requested. | Whole source root |
 | `--top-category TEXT` | Top-level Moodle category. | None |
 | `--output-root PATH` | Required output root. | None |
 | `--mode context\|agent\|remote\|batch\|sequential` | AI or OCR communication mode. | `context` |
@@ -313,9 +457,16 @@ other resume settings.
 | `--repair-backup-root PATH` | Required new separate directory for pre-repair backups. | None |
 | `--replace-pages START END` | Re-extract and replace saved batches for an inclusive page range. | None |
 | `--disable-ocr-cache` | Disable local OCR cache. | False |
+| `--rebuild-combined-xml` | Rebuild hierarchical combined Moodle XML after successful extraction. | False |
 | `--verbose` | Print per-file metadata. | False |
 
-`--repair` cannot be combined with `--resume`, `--force`, or `--replace-pages`. The extraction script does not rebuild combined Moodle XML; this is done after a successful run by the shared combiner.
+`--repair` cannot be combined with `--resume`, `--force`, or `--replace-pages`. Combined Moodle XML is not rebuilt unless `--rebuild-combined-xml` is supplied. To rebuild later, run:
+
+```bash
+python scripts/rebuild_combined_moodle_xml.py \
+  --output-root ../question-papers-vault-moodle \
+  --subtree ncert-exemplar-question-bank
+```
 
 ### OCR-only extraction
 
@@ -358,10 +509,31 @@ For chapter-code inputs such as `kebo101.pdf`, the wrapper keeps XML in the
 dedicated chapter directory and reuses a matching OCR cache in that directory's
 `ocr/cache/`.
 There is no `--resume` flag: matching outputs are reused by default. Adaptive
-checkpoints record each completed XML's category and SHA-256. A category or
-checksum mismatch must be resolved before reuse; `--force` regenerates instead.
-Reuse also requires the original spec and language settings. The migration
-does not replace the saved spec fingerprint with that of a newer template.
+checkpoints embed the spec used to create them and record each completed XML's
+category and SHA-256. On reuse, the embedded spec takes precedence over a
+changed or explicitly supplied spec, so an interrupted run continues with its
+original allocation rules. `--force` regenerates using the currently selected
+spec when one is available; if not, it falls back to the embedded spec.
+Language settings and saved output integrity must still match for reuse.
+Completed legacy checkpoints without an embedded spec can still be skipped
+when their saved files, categories, checksums and question counts validate;
+an incomplete legacy checkpoint still needs its original spec to resume.
+Grading-contract version enforcement and custom grading migration are deferred.
+Resume checks preserve existing XML grading; they do not certify exam scoring.
+`--verbose` prints the per-source effective spec and checkpoint path, while all
+parsed command-line arguments are printed at startup.
+Combined Moodle XML is not rebuilt unless `--rebuild-combined-xml` is supplied;
+this lets generation finish or resume without failing on unrelated or incomplete
+checkpoints elsewhere in the output tree. The standalone
+`scripts/rebuild_combined_moodle_xml.py` command can rebuild it later, optionally
+limited to an output subtree.
+When separate question-type generation is enabled, `--split-large-question-types`
+limits each generation request to `--question-type-chunk-size` questions
+(default `40`). Valid chunk results are merged into one XML per type and their
+temporary XML/cache files are removed after the type succeeds. If a chunk fails,
+validated chunks are retained for resume and the failed XML is saved under the
+chapter's hidden `.failed/` directory. Failed artifacts are diagnostic only
+and are not included in combined Moodle XML.
 
 To migrate legacy adaptive outputs without generating questions, stop all
 writers and first run a read-only check:
@@ -381,7 +553,8 @@ and other non-Moodle assets are not changed.
 | Option | Purpose | Default |
 |---|---|---|
 | `--source-root PATH` | Required root containing PDF/Markdown sources. | None |
-| `--subtree PATH` | Existing directory inside `--source-root`; limits discovery. | Whole source root |
+| `--subtree PATH` | Existing directory inside `--source-root`; limits discovery and, with `--rebuild-combined-xml`, rebuilding. | Whole source root |
+| `--source-file PATH` | Process one source file relative to `--source-root`; mutually exclusive with `--subtree`. | All sources |
 | `--top-category TEXT` | Top-level Moodle category. | None |
 | `--output-root PATH` | Required root for mirrored question outputs. | None |
 | `--mode context\|agent\|remote\|batch\|sequential` | AI communication mode. | `context` |
@@ -399,6 +572,8 @@ and other non-Moodle assets are not changed.
 | `--spec PATH` | Explicit YAML/JSON spec; otherwise select a matching subject template. | Inferred |
 | `--instruction-file PATH` | Optional instruction profile. | None |
 | `--separate-by-question-type` | Write each exact/adaptive question type to separate XML. | False |
+| `--split-large-question-types` | Generate large question types in chunks; requires `--separate-by-question-type`. | False |
+| `--question-type-chunk-size COUNT` | Maximum questions per generation request when splitting is enabled. | `40` |
 | `--translate-to LANGUAGES` | Create non-English English-master bilingual outputs. | None |
 | `--parallel-workers COUNT` | Maximum concurrent source files. | `1` |
 | `--bucket-name NAME` | GCS bucket for remote mode. | `GCS_BUCKET_NAME` |
@@ -407,8 +582,9 @@ and other non-Moodle assets are not changed.
 | `--footer-text TEXT` | Repeating HTML PDF footer. | Empty |
 | `--dry-run` | Print commands without executing. | False |
 | `--force` | Generate even when matching output exists. | False |
+| `--rebuild-combined-xml` | Rebuild hierarchical combined Moodle XML after successful generation. | False |
 | `--disable-ocr-cache` | Force fresh Mistral OCR. | False |
-| `--verbose` | Print inferred per-file metadata. | False |
+| `--verbose` | Print per-file metadata and effective spec/checkpoint path. | False |
 
 ### Paper generation
 
@@ -661,7 +837,8 @@ python scripts/cleanup.py all
 - Subject chapter-bank templates are under `src/academic_content_pipeline/resources/spec_templates/<exam>/`.
 - The exam manifest is `src/academic_content_pipeline/resources/spec_templates/exam_template_manifest.yaml`.
 - Prompt rules are under `prompts/core/`, `prompts/extractor/`, `prompts/generator/`, `prompts/instructions/`, and `prompts/translator/`.
-- Successful Moodle XML extraction, question generation, and paper generation rebuilds hierarchical combined XML files named after their containing folders (for example, `2013_combined_moodle.xml`).
+- Question generation and extraction rebuild combined XML only when `--rebuild-combined-xml` is supplied. Paper generation continues to rebuild after successful jobs.
+- Run `python scripts/rebuild_combined_moodle_xml.py --output-root PATH [--subtree RELATIVE_PATH]` to rebuild hierarchical combined XML from existing outputs.
 - Do not import individual source XML and an ancestor combined XML together unless duplicate questions are intentional.
 - Enable **Get category from file** in Moodle for categorized XML imports.
 - Run language combinations into separate staging trees or separate output roots because OCR caches, images, temporary files, and checkpoints are isolated per output root.

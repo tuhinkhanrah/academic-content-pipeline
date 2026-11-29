@@ -35,6 +35,7 @@ from mirrored_path_utils import rebuild_mirrored_combined_xml, resolve_subtree
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from academic_content_pipeline.chapter_output_integrity import chapter_output_record, check_chapter_records
+from academic_content_pipeline.chapter_sources import is_chapter_source
 from academic_content_pipeline.moodle_categories import build_category_path
 
 
@@ -98,11 +99,7 @@ def infer_metadata_from_path(
 
 def iter_source_files(source_root: Path) -> Iterable[Path]:
     for path in sorted(source_root.rglob("*")):
-        if (
-            path.is_file()
-            and path.suffix.lower() in {".pdf", ".md"}
-            and not path.name.startswith(("sliced_", "temp_"))
-        ):
+        if is_chapter_source(path):
             yield path
 
 
@@ -127,24 +124,113 @@ def language_tokens(languages: str) -> List[str]:
     return list(dict.fromkeys(token for token in tokens if token)) or ["english"]
 
 
-def load_spec_exam_name(spec_path: Path | None) -> str | None:
-    if spec_path is None:
-        return None
+def load_spec_data(spec_path: Path) -> dict[str, object]:
     if not spec_path.is_file():
         raise FileNotFoundError(f"Question-generation spec does not exist: {spec_path}")
     if spec_path.suffix.lower() not in {".yaml", ".yml", ".json"}:
         raise ValueError("--spec must point to a YAML or JSON paper spec.")
-    with spec_path.open("r", encoding="utf-8") as spec_file:
-        if spec_path.suffix.lower() == ".json":
-            import json
-
-            spec_data = json.load(spec_file)
-        else:
-            spec_data = yaml.safe_load(spec_file) or {}
+    raw = spec_path.read_text(encoding="utf-8")
+    spec_data = (
+        json.loads(raw)
+        if spec_path.suffix.lower() == ".json"
+        else yaml.safe_load(raw) or {}
+    )
     if not isinstance(spec_data, dict):
         raise ValueError(f"Question-generation spec must contain a mapping: {spec_path}")
+    return spec_data
+
+
+def spec_exam_name(spec_data: dict[str, object] | None) -> str | None:
+    if spec_data is None:
+        return None
     exam_name = str(spec_data.get("exam_name", "")).strip()
     return exam_name or None
+
+
+def question_type_mode(spec_data: dict[str, object] | None) -> str:
+    if spec_data is None:
+        return "automatic"
+    config = spec_data.get("question_types")
+    if isinstance(config, list):
+        return "exact"
+    if isinstance(config, dict):
+        mode = config.get("mode", "automatic")
+        return mode.casefold() if isinstance(mode, str) else ""
+    return "automatic"
+
+
+def load_embedded_manifest_spec(manifest: object) -> dict[str, object] | None:
+    if not isinstance(manifest, dict):
+        return None
+    embedded_spec = manifest.get("spec")
+    if not isinstance(embedded_spec, dict):
+        return None
+    content = embedded_spec.get("content")
+    spec_format = embedded_spec.get("format")
+    if (
+        not isinstance(content, str)
+        or not isinstance(spec_format, str)
+        or spec_format.casefold() not in {"yaml", "yml", "json"}
+    ):
+        return None
+    try:
+        spec_data = (
+            json.loads(content)
+            if spec_format.casefold() == "json"
+            else yaml.safe_load(content) or {}
+        )
+    except (json.JSONDecodeError, yaml.YAMLError):
+        return None
+    return spec_data if isinstance(spec_data, dict) else None
+
+
+def find_embedded_adaptive_manifest(
+    output_dir: Path,
+    current_prefix: str,
+    source_stem: str,
+    languages: str,
+    translate_to: List[str],
+) -> tuple[Path, dict[str, object]] | None:
+    expected_languages = [
+        language.strip().casefold()
+        for language in languages.split(",")
+        if language.strip()
+    ] or ["english"]
+    expected_translations = [language.strip().casefold() for language in translate_to]
+    manifest_paths = [
+        output_dir / f"{current_prefix}_question_types.json",
+        *sorted(output_dir.glob(f"{source_stem}_*_question_types.json")),
+    ]
+    matches: list[tuple[Path, dict[str, object]]] = []
+    seen_paths: set[Path] = set()
+    for manifest_path in manifest_paths:
+        if manifest_path in seen_paths or not manifest_path.is_file():
+            continue
+        seen_paths.add(manifest_path)
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if (
+            not isinstance(manifest, dict)
+            or manifest.get("status") not in {"completed", "in_progress"}
+            or manifest.get("languages") != expected_languages
+            or manifest.get("translate_to") != expected_translations
+        ):
+            continue
+        spec_data = load_embedded_manifest_spec(manifest)
+        if spec_data is None:
+            continue
+        match = (manifest_path, spec_data)
+        if manifest_path.name == f"{current_prefix}_question_types.json":
+            return match
+        matches.append(match)
+    if len(matches) > 1:
+        raise ValueError(
+            "Multiple adaptive checkpoints contain embedded specs for "
+            f"{source_stem} in {output_dir}; use --force or remove stale checkpoints."
+        )
+    return matches[0] if matches else None
 
 
 def infer_subject_from_path(input_path: Path, source_root: Path) -> str | None:
@@ -270,30 +356,14 @@ def load_question_type_mode(spec_path: Path | None) -> str:
     """Return the configured question-type mode, defaulting to automatic."""
     if spec_path is None:
         return "automatic"
-    if not spec_path.is_file():
-        raise FileNotFoundError(f"Question-generation spec does not exist: {spec_path}")
-    raw = spec_path.read_text(encoding="utf-8")
-    spec_data = (
-        json.loads(raw)
-        if spec_path.suffix.lower() == ".json"
-        else yaml.safe_load(raw) or {}
-    )
-    if not isinstance(spec_data, dict):
-        raise ValueError(f"Question-generation spec must contain a mapping: {spec_path}")
-    config = spec_data.get("question_types")
-    if isinstance(config, list):
-        return "exact"
-    if isinstance(config, dict):
-        mode = config.get("mode", "automatic")
-        return mode.casefold() if isinstance(mode, str) else ""
-    return "automatic"
+    return question_type_mode(load_spec_data(spec_path))
 
 
 def has_valid_adaptive_output_manifest(
     output_dir: Path,
     manifest_prefix: str,
     required_prefixes: List[str],
-    spec_path: Path,
+    spec_path: Path | None,
     languages: str,
     translate_to: List[str],
     categories: dict[str, str] | None = None,
@@ -313,16 +383,30 @@ def has_valid_adaptive_output_manifest(
         if language.strip()
     ] or ["english"]
     expected_translations = [language.strip().casefold() for language in translate_to]
-    if (
-        manifest.get("spec_sha256")
-        != hashlib.sha256(spec_path.read_bytes()).hexdigest()
-        or manifest.get("languages") != expected_languages
-        or manifest.get("translate_to") != expected_translations
+    has_embedded_spec = load_embedded_manifest_spec(manifest) is not None
+    spec_matches = has_embedded_spec or (
+        spec_path is not None
+        and spec_path.is_file()
+        and manifest.get("spec_sha256")
+        == hashlib.sha256(spec_path.read_bytes()).hexdigest()
+    )
+    language_settings_match = (
+        manifest.get("languages") == expected_languages
+        and manifest.get("translate_to") == expected_translations
+    )
+    completed_legacy_checkpoint = (
+        manifest.get("status") == "completed"
+        and isinstance(manifest.get("output_integrity"), dict)
+    )
+    if not language_settings_match or (
+        not spec_matches and not completed_legacy_checkpoint
     ):
         if "output_integrity" in manifest:
+            spec_guidance = "embedded" if has_embedded_spec else "original"
             raise ValueError(
                 f"Chapter checkpoint settings differ: {manifest_path}. "
-                "Use the original spec and language settings, or --force to regenerate."
+                f"Use the {spec_guidance} spec and original language settings, "
+                "or --force to regenerate."
             )
         return False
 
@@ -472,6 +556,7 @@ def command_for_input(
     page_range: List[int] | None,
     exam_duration_minutes: int | None,
     spec_path: Path | None,
+    adaptive_spec_manifest: Path | None,
     instruction_file: Path | None,
     separate_by_question_type: bool,
     translate_to: str,
@@ -483,6 +568,8 @@ def command_for_input(
     bucket_name: str | None,
     top_category: str | None = None,
     source_root: Path | None = None,
+    split_large_question_types: bool = False,
+    question_type_chunk_size: int = 40,
 ) -> List[str]:
     output_dir.mkdir(parents=True, exist_ok=True)
     command = [
@@ -526,10 +613,18 @@ def command_for_input(
         command.extend(["--exam-duration-minutes", str(exam_duration_minutes)])
     if spec_path is not None:
         command.extend(["--spec", str(spec_path)])
+    if adaptive_spec_manifest is not None:
+        command.extend(["--adaptive-spec-manifest", str(adaptive_spec_manifest)])
     if instruction_file is not None:
         command.extend(["--instruction-file", str(instruction_file)])
     if separate_by_question_type:
         command.append("--separate-by-question-type")
+    if split_large_question_types:
+        command.append("--split-large-question-types")
+    if split_large_question_types or question_type_chunk_size != 40:
+        command.extend(
+            ["--question-type-chunk-size", str(question_type_chunk_size)]
+        )
     if translate_to:
         command.extend(["--translate-to", translate_to])
     if force:
@@ -569,8 +664,10 @@ def main(argv: List[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Generate chapter questions while mirroring source folders."
     )
-    parser.add_argument("--source-root", type=Path, required=True, help="Root containing PDF/Markdown sources.")
-    parser.add_argument("--subtree", type=Path, help="Only process this directory relative to --source-root.")
+    parser.add_argument("--source-root", type=Path, required=True, help="Root containing PDF/Markdown/YAML chapter sources.")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--subtree", type=Path, help="Only process this directory relative to --source-root.")
+    selection.add_argument("--source-file", type=Path, help="Only process this file relative to --source-root.")
     parser.add_argument("--top-category", help="Top-level Moodle question bank category.")
     parser.add_argument("--output-root", type=Path, required=True, help="Root for mirrored question outputs.")
     parser.add_argument(
@@ -608,6 +705,17 @@ def main(argv: List[str] | None = None) -> int:
         help="Generate each exact or adaptively planned question type into its own Moodle XML file.",
     )
     parser.add_argument(
+        "--split-large-question-types",
+        action="store_true",
+        help="Split question-type generation into bounded chunks.",
+    )
+    parser.add_argument(
+        "--question-type-chunk-size",
+        type=int,
+        default=40,
+        help="Maximum questions per question-type request when splitting is enabled.",
+    )
+    parser.add_argument(
         "--translate-to",
         default="",
         help="Create additional English-master bilingual output(s) for comma-separated languages.",
@@ -619,9 +727,22 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument("--footer-text", default="", help="Optional repeating footer on HTML-rendered PDFs.")
     parser.add_argument("--dry-run", action="store_true", help="Print commands without running them.")
     parser.add_argument("--force", action="store_true", help="Generate even if a matching output already exists.")
+    parser.add_argument(
+        "--rebuild-combined-xml",
+        action="store_true",
+        help="Rebuild hierarchical combined Moodle XML after successful generation.",
+    )
     parser.add_argument("--disable-ocr-cache", action="store_true", help="Force fresh Mistral OCR for PDF inputs.")
-    parser.add_argument("--verbose", action="store_true", help="Print per-file inferred metadata.")
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Print per-file inferred metadata and selected specs.",
+    )
     args = parser.parse_args(argv)
+
+    print("Arguments:")
+    for name, value in vars(args).items():
+        print(f"  {name}={value!r}")
 
     if args.mode == "sequential":
         args.mode = "context"
@@ -636,6 +757,14 @@ def main(argv: List[str] | None = None) -> int:
             parser.error("--separate-by-question-type requires --output-format xml.")
         if args.num_papers != 1:
             parser.error("--separate-by-question-type cannot be combined with --num-papers.")
+    if args.question_type_chunk_size < 1:
+        parser.error("--question-type-chunk-size must be at least 1.")
+    if args.split_large_question_types and not args.separate_by_question_type:
+        parser.error(
+            "--split-large-question-types requires --separate-by-question-type."
+        )
+    if args.rebuild_combined_xml and args.output_format != "xml":
+        parser.error("--rebuild-combined-xml requires --output-format xml.")
     translate_targets = list(
         dict.fromkeys(
             language.strip()
@@ -668,14 +797,27 @@ def main(argv: List[str] | None = None) -> int:
         raise NotADirectoryError(f"Source root does not exist or is not a directory: {source_root}")
     try:
         scan_root = resolve_subtree(source_root, args.subtree)
+        if args.source_file is not None:
+            if args.source_file.is_absolute():
+                raise ValueError("--source-file must be relative to --source-root.")
+            selected = (source_root / args.source_file).resolve()
+            if not selected.is_relative_to(source_root) or not is_chapter_source(selected):
+                raise ValueError("--source-file must be an existing chapter source inside --source-root.")
+            source_files = [selected]
+        else:
+            source_files = list(iter_source_files(scan_root))
     except ValueError as exc:
         parser.error(str(exc))
+    combined_output_root = (
+        output_root / scan_root.relative_to(source_root)
+        if args.subtree is not None
+        else output_root
+    )
     explicit_spec_path = args.spec.expanduser().resolve() if args.spec else None
 
-    source_files = list(iter_source_files(scan_root))
     if not source_files:
         parser.error(
-            f"No PDF or Markdown source files found under: {scan_root}"
+            f"No PDF, Markdown or chapter-syllabus YAML source files found under: {scan_root}"
         )
     output_root.mkdir(parents=True, exist_ok=True)
 
@@ -694,14 +836,48 @@ def main(argv: List[str] | None = None) -> int:
             standard,
             subject,
         )
-        if args.separate_by_question_type and selected_spec_path is None:
-            raise ValueError(
-                "Cannot generate separate question-type outputs for "
-                f"{input_path}: no --spec was provided and no default "
-                f"subject template was found for exam '{standard}' and "
-                f"subject '{subject or 'unknown'}'."
+        output_dir = build_output_dir(source_root, input_path, output_root)
+        current_spec_data = None
+        current_spec_error: Exception | None = None
+        if selected_spec_path is not None:
+            try:
+                current_spec_data = load_spec_data(selected_spec_path)
+            except (OSError, ValueError, yaml.YAMLError) as exc:
+                current_spec_error = exc
+        current_spec_exam_name = spec_exam_name(current_spec_data)
+        current_prefix = build_output_prefix(
+            input_path,
+            standard,
+            args.languages,
+            current_spec_exam_name,
+        )
+        embedded_spec_manifest_path = None
+        effective_spec_data = current_spec_data
+        if (
+            args.separate_by_question_type
+            and output_dir.is_dir()
+            and (not args.force or current_spec_data is None)
+        ):
+            saved_checkpoint = find_embedded_adaptive_manifest(
+                output_dir,
+                current_prefix,
+                re.sub(r"[^a-zA-Z0-9._-]+", "_", input_path.stem).strip("._-")
+                or "output",
+                args.languages,
+                translate_targets,
             )
-        if selected_spec_path is None:
+            if saved_checkpoint is not None:
+                embedded_spec_manifest_path, effective_spec_data = saved_checkpoint
+        if effective_spec_data is None:
+            if current_spec_error is not None:
+                raise current_spec_error
+            if args.separate_by_question_type:
+                raise ValueError(
+                    "Cannot generate separate question-type outputs for "
+                    f"{input_path}: no --spec was provided and no default "
+                    f"subject template was found for exam '{standard}' and "
+                    f"subject '{subject or 'unknown'}'."
+                )
             missing_profile_key = (standard, subject)
             if missing_profile_key not in missing_profile_warnings:
                 print(
@@ -711,18 +887,33 @@ def main(argv: List[str] | None = None) -> int:
                     file=sys.stderr,
                 )
                 missing_profile_warnings.add(missing_profile_key)
-        selected_spec_exam_name = load_spec_exam_name(selected_spec_path)
+        selected_spec_exam_name = spec_exam_name(effective_spec_data)
         adaptive_question_types = (
             args.separate_by_question_type
-            and load_question_type_mode(selected_spec_path) == "adaptive"
+            and question_type_mode(effective_spec_data) == "adaptive"
         )
+        if embedded_spec_manifest_path is not None and not adaptive_question_types:
+            raise ValueError(
+                f"Embedded spec in {embedded_spec_manifest_path} is not adaptive."
+            )
+        if args.verbose:
+            effective_spec = (
+                f"embedded in {embedded_spec_manifest_path}"
+                if embedded_spec_manifest_path is not None
+                else str(selected_spec_path or "none")
+            )
+            print(
+                f"{input_path.relative_to(source_root)} -> "
+                f"standard={standard}, subject={subject or 'unknown'}, "
+                f"effective_spec={effective_spec}, "
+                f"tags={tags}"
+            )
         question_type_suffixes = (
             load_separate_question_type_suffixes(selected_spec_path)
             if args.separate_by_question_type and not adaptive_question_types
             else []
         )
         instruction_file = resolve_instruction_file(args.instruction_file)
-        output_dir = build_output_dir(source_root, input_path, output_root)
         prefix = build_output_prefix(
             input_path,
             standard,
@@ -771,7 +962,6 @@ def main(argv: List[str] | None = None) -> int:
             has_adaptive_outputs = (
                 not args.force
                 and output_dir.exists()
-                and selected_spec_path is not None
                 and has_valid_adaptive_output_manifest(
                     output_dir,
                     required_prefixes[0],
@@ -823,13 +1013,6 @@ def main(argv: List[str] | None = None) -> int:
             )
             skipped_files.append((input_path, first_existing))
             continue
-        if args.verbose:
-            print(
-                f"{input_path.relative_to(source_root)} -> "
-                f"standard={standard}, subject={subject or 'unknown'}, "
-                f"spec={selected_spec_path or 'none'}, tags={tags}"
-            )
-
         command = command_for_input(
             input_path,
             output_dir,
@@ -846,9 +1029,16 @@ def main(argv: List[str] | None = None) -> int:
             difficulty_mix=args.difficulty_mix,
             page_range=args.page_range,
             exam_duration_minutes=args.exam_duration_minutes,
-            spec_path=selected_spec_path,
+            spec_path=(
+                None
+                if embedded_spec_manifest_path is not None
+                else selected_spec_path
+            ),
+            adaptive_spec_manifest=embedded_spec_manifest_path,
             instruction_file=instruction_file,
             separate_by_question_type=args.separate_by_question_type,
+            split_large_question_types=args.split_large_question_types,
+            question_type_chunk_size=args.question_type_chunk_size,
             translate_to=args.translate_to,
             force=args.force,
             watermark_text=args.watermark_text,
@@ -865,15 +1055,18 @@ def main(argv: List[str] | None = None) -> int:
             print(subprocess.list2cmdline(command))
         else:
             command.append("--defer-combined-xml")
-            jobs.append((input_path, command))
+        jobs.append((input_path, command))
 
     if args.dry_run:
-        print(f"Prepared {len(source_files)} source file(s); skipped {len(skipped_files)} existing output(s).")
+        print(
+            f"Prepared {len(jobs)} source file(s); scanned {len(source_files)}; "
+            f"skipped {len(skipped_files)} existing output(s)."
+        )
         return 0
     if not jobs:
         print(f"No questions to generate. Skipped {len(skipped_files)} existing output(s).")
-        if args.output_format == "xml":
-            rebuild_mirrored_combined_xml(output_root)
+        if args.rebuild_combined_xml:
+            rebuild_mirrored_combined_xml(combined_output_root)
         return 0
 
     failures = 0
@@ -898,8 +1091,8 @@ def main(argv: List[str] | None = None) -> int:
         f"skipped {len(skipped_files)} existing output(s); "
         f"failed {failures} file(s)."
     )
-    if not failures and args.output_format == "xml":
-        rebuild_mirrored_combined_xml(output_root)
+    if not failures and args.rebuild_combined_xml:
+        rebuild_mirrored_combined_xml(combined_output_root)
     return 1 if failures else 0
 
 

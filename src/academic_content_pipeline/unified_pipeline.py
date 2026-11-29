@@ -9,7 +9,7 @@ Modes of Communication:
 
 Functionalities:
   1. extract               : Extract questions from PDF question papers via Mistral OCR
-  2. generate-questions     : Synthesize questions from chapter PDFs/MDs
+  2. generate-questions     : Synthesize questions from chapter PDF/Markdown/YAML
   3. generate-paper         : Synthesize full mock exams from YAML specs / syllabi
   4. generate-tutorial      : Generate exam-oriented tutorials with practice questions
   5. translate-artifacts    : Translate reviewed English XML, HTML, and TeX artifacts
@@ -267,13 +267,19 @@ def add_task_subparsers(subparser_dest: Any) -> None:
     p_ext.add_argument("--verify-online", action="store_true", help="Verify answers online.")
 
     # 2. generate-questions
-    p_chap = subparser_dest.add_parser("generate-questions", help="Synthesize practice questions from chapter PDFs/MDs.")
+    p_chap = subparser_dest.add_parser("generate-questions", help="Synthesize practice questions from chapter PDF/Markdown/YAML.")
     add_common_options(p_chap)
     add_category_options(p_chap)
-    p_chap.add_argument("--input-dir", type=Path, default=None, help="Directory containing chapter PDFs or MDs.")
-    p_chap.add_argument("--input-file", type=Path, default=None, help="Single chapter PDF or MD file.")
+    p_chap.add_argument("--input-dir", type=Path, default=None, help="Directory containing PDF/Markdown/YAML chapter sources.")
+    p_chap.add_argument("--input-file", type=Path, default=None, help="Single PDF/Markdown/YAML chapter source.")
     p_chap.add_argument("--output-dir-is-work-dir", action="store_true", help=argparse.SUPPRESS)
     p_chap.add_argument("--spec", type=Path, default=None, help="Optional YAML paper spec for a formal PDF header.")
+    p_chap.add_argument(
+        "--adaptive-spec-manifest",
+        type=Path,
+        default=None,
+        help=argparse.SUPPRESS,
+    )
     p_chap.add_argument("--exam-duration-minutes", type=int, default=None, help="Exam duration in minutes for PDF output only.")
     p_chap.add_argument("--num-questions", type=int, default=5, help="Number of questions to synthesize.")
     p_chap.add_argument("--num-papers", type=int, default=1, help="Split the generated XML questions across this many papers.")
@@ -281,6 +287,17 @@ def add_task_subparsers(subparser_dest: Any) -> None:
         "--separate-by-question-type",
         action="store_true",
         help="Generate each exact or adaptively planned question type into its own Moodle XML file.",
+    )
+    p_chap.add_argument(
+        "--split-large-question-types",
+        action="store_true",
+        help="Split question-type generation into bounded chunks.",
+    )
+    p_chap.add_argument(
+        "--question-type-chunk-size",
+        type=int,
+        default=40,
+        help="Maximum questions generated per question-type request when splitting is enabled.",
     )
     p_chap.add_argument("--difficulty-mix", default="easy:0.2,medium:0.5,hard:0.3", help="Difficulty ratio breakdown for generated questions.")
     p_chap.add_argument("--page-range", type=int, nargs=2, metavar=("START", "END"), help="Page range for chapter PDF.")
@@ -316,8 +333,8 @@ def add_task_subparsers(subparser_dest: Any) -> None:
         help="Generate an exam-oriented chapter tutorial with practice questions and solutions.",
     )
     add_common_options(p_tutorial)
-    p_tutorial.add_argument("--input-dir", type=Path, default=None, help="Directory containing chapter PDFs or MDs.")
-    p_tutorial.add_argument("--input-file", type=Path, default=None, help="Single chapter PDF or MD file.")
+    p_tutorial.add_argument("--input-dir", type=Path, default=None, help="Directory containing PDF/Markdown/YAML chapter sources.")
+    p_tutorial.add_argument("--input-file", type=Path, default=None, help="Single PDF/Markdown/YAML chapter source.")
     p_tutorial.add_argument("--page-range", type=int, nargs=2, metavar=("START", "END"), help="Page range for chapter PDF.")
     p_tutorial.add_argument("--title", default=None, help="Optional title for the generated tutorial document.")
     p_tutorial.add_argument(
@@ -517,6 +534,17 @@ def main():
         action="store_true",
         help="Generate each exact or adaptively planned question type into its own Moodle XML file.",
     )
+    p_direct_chap.add_argument(
+        "--split-large-question-types",
+        action="store_true",
+        help="Split question-type generation into bounded chunks.",
+    )
+    p_direct_chap.add_argument(
+        "--question-type-chunk-size",
+        type=int,
+        default=40,
+        help="Maximum questions generated per question-type request when splitting is enabled.",
+    )
     p_direct_chap.add_argument("--difficulty-mix", default="easy:0.2,medium:0.5,hard:0.3")
     p_direct_chap.add_argument("--page-range", type=int, nargs=2, metavar=("START", "END"))
     p_direct_chap.add_argument(
@@ -674,16 +702,22 @@ def main():
                 f"and --translate-to: {', '.join(conflicting_targets)}."
             )
     if task == "generate-questions" and args.separate_by_question_type:
-        if args.spec is None:
+        if args.spec is None and args.adaptive_spec_manifest is None:
             parser.error(
-                "--separate-by-question-type requires --spec with exact counts "
-                "or an adaptive question-type profile."
+                "--separate-by-question-type requires --spec or an adaptive checkpoint."
             )
         if args.output_format != "xml":
             parser.error("--separate-by-question-type requires --output-format xml.")
         if args.num_papers != 1:
             parser.error(
                 "--separate-by-question-type cannot be combined with --num-papers."
+            )
+    if task == "generate-questions":
+        if args.question_type_chunk_size < 1:
+            parser.error("--question-type-chunk-size must be at least 1.")
+        if args.split_large_question_types and not args.separate_by_question_type:
+            parser.error(
+                "--split-large-question-types requires --separate-by-question-type."
             )
     if task == "generate-paper":
         if args.category_year is not None and args.output_format != "xml":
@@ -1005,6 +1039,11 @@ def main():
                 page_range=args.page_range,
                 exam_duration_minutes=getattr(args, "exam_duration_minutes", None),
                 spec_path=getattr(args, "spec", None),
+                adaptive_spec_manifest_path=getattr(
+                    args,
+                    "adaptive_spec_manifest",
+                    None,
+                ),
                 mcq_types_path=args.mcq_types,
                 watermark_text=getattr(args, "watermark_text", ""),
                 header_text=getattr(args, "header_text", ""),
@@ -1015,6 +1054,16 @@ def main():
                     args,
                     "separate_by_question_type",
                     False,
+                ),
+                split_large_question_types=getattr(
+                    args,
+                    "split_large_question_types",
+                    False,
+                ),
+                question_type_chunk_size=getattr(
+                    args,
+                    "question_type_chunk_size",
+                    40,
                 ),
                 top_category=args.top_category if args.output_format == "xml" else None,
                 source_root=args.source_root if args.output_format == "xml" else None,

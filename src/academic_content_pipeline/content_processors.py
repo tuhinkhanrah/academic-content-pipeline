@@ -4,7 +4,7 @@ content_processors.py - Core Content Processing Classes.
 
 Classes:
   1. QuestionPaperExtractor : Extracts questions & diagrams from exam paper PDFs.
-  2. QuestionGenerator      : Synthesizes calibrated questions from source PDFs/MDs.
+  2. QuestionGenerator      : Synthesizes calibrated questions from PDF/Markdown/YAML sources.
   3. PaperGenerator         : Synthesizes full mock exam papers from syllabi & specs.
 """
 
@@ -32,6 +32,7 @@ from .ai_communicators import (
 from .artifact_translator import translate_assessment_artifact
 from .mistral_ocr import MistralOCREngine
 from .chapter_output_integrity import check_chapter_records
+from .chapter_sources import chapter_metadata, is_chapter_source, load_chapter_text, record_chapter_outputs
 from .moodle_categories import build_category_path, remove_moodle_categories, set_moodle_category
 from .output_renderers import OutputRenderer
 from .reference_paper import (
@@ -251,7 +252,7 @@ class TutorialGenerator:
             markdown_text = ocr_result.full_markdown
             image_map = ocr_result.all_images
         else:
-            markdown_text = load_file_content(input_file)
+            markdown_text = load_chapter_text(input_file)
 
         system_instruction = build_tutorial_system_instruction(self.pdf_engine)
         lang_instruction, lang_tags = build_language_instructions(
@@ -263,7 +264,8 @@ class TutorialGenerator:
         language_instruction = "\n\n".join(part for part in [lang_instruction, tutorial_lang_instruction] if part and part.strip())
         all_tags = [t.strip() for t in self.tags.split(",") if t.strip()] + lang_tags
 
-        tutorial_title = self.tutorial_title or input_file.stem.replace("_", " ").replace("-", " ").title()
+        source_title = chapter_metadata(input_file, markdown_text)["title"]
+        tutorial_title = self.tutorial_title or source_title or input_file.stem.replace("_", " ").replace("-", " ").title()
         prompt_path = self._resolve_tutorial_prompt_path()
         prompt_text = load_prompt_template(
             prompt_path,
@@ -320,19 +322,22 @@ class TutorialGenerator:
             logger.info("✨ Wrote tutorial HTML to: %s", output_path)
         elapsed = time.perf_counter() - item_start
         logger.info("⏱️ [GENERATE-TUTORIAL] %s completed in %.2f seconds (%.2f minutes)", input_file.name, elapsed, elapsed / 60.0)
+        outputs = [output_path]
+        html_path = output_path.with_suffix(".html")
+        if self.generate_pdf and self.pdf_engine == "html" and html_path.is_file():
+            outputs.append(html_path)
+        record_chapter_outputs(input_file, markdown_text, outputs)
         return output_path
 
     def process_directory(self, input_dir: Path, output_dir: Path) -> List[Path]:
-        """Processes all chapter PDFs and MDs in an input directory."""
+        """Processes chapter PDF, Markdown and YAML syllabus inputs."""
         input_dir = Path(input_dir).resolve()
         source_files = [
             f for f in input_dir.rglob("*")
-            if f.suffix.lower() in [".pdf", ".md"]
-            and not f.name.startswith("sliced_")
-            and not f.name.startswith("temp_")
+            if is_chapter_source(f)
         ]
         if not source_files:
-            logger.warning(f"No valid chapter files (.pdf, .md) found in {input_dir}")
+            logger.warning(f"No valid chapter files (.pdf, .md, .yaml, .yml) found in {input_dir}")
             return []
 
         directory_start = time.perf_counter()
@@ -2010,6 +2015,7 @@ class QuestionGenerator:
         staging_dir: Path = Path("output"),
         exam_duration_minutes: Optional[int] = None,
         spec_path: Optional[Path] = None,
+        adaptive_spec_manifest_path: Optional[Path] = None,
         mcq_types_path: Path = resource_path("catalogs/mcq_types.yaml"),
         watermark_text: str = "",
         num_papers: int = 1,
@@ -2018,6 +2024,8 @@ class QuestionGenerator:
         translate_to: Optional[List[str]] = None,
         force_overwrite: bool = False,
         separate_by_question_type: bool = False,
+        split_large_question_types: bool = False,
+        question_type_chunk_size: int = 40,
         top_category: Optional[str] = None,
         source_root: Optional[Path] = None,
     ):
@@ -2053,6 +2061,14 @@ class QuestionGenerator:
         self.num_questions = num_questions
         self.num_papers = num_papers
         self.separate_by_question_type = bool(separate_by_question_type)
+        self.split_large_question_types = bool(split_large_question_types)
+        self.question_type_chunk_size = int(question_type_chunk_size)
+        if self.question_type_chunk_size < 1:
+            raise ValueError("--question-type-chunk-size must be at least 1.")
+        if self.split_large_question_types and not self.separate_by_question_type:
+            raise ValueError(
+                "--split-large-question-types requires --separate-by-question-type."
+            )
         self.output_format = output_format.lower()
         if self.num_papers < 1:
             raise ValueError("--num-papers must be at least 1")
@@ -2079,6 +2095,11 @@ class QuestionGenerator:
         self.staging_dir = Path(staging_dir)
         self.exam_duration_minutes = exam_duration_minutes
         self.spec_path = Path(spec_path).resolve() if spec_path else None
+        self.adaptive_spec_manifest_path = (
+            Path(adaptive_spec_manifest_path).resolve()
+            if adaptive_spec_manifest_path
+            else None
+        )
         self.mcq_types_path = Path(mcq_types_path)
 
     def process_file(
@@ -2089,7 +2110,7 @@ class QuestionGenerator:
         *,
         output_dir_is_work_dir: bool = False,
     ) -> Path | List[Path]:
-        """Synthesizes questions from a chapter file (.pdf or .md)."""
+        """Synthesize questions from a PDF, Markdown, or structured YAML chapter."""
         input_file = Path(input_file).resolve()
         if not input_file.is_file():
             raise FileNotFoundError(f"Chapter input file not found: {input_file}")
@@ -2117,12 +2138,66 @@ class QuestionGenerator:
         prompt_dir.mkdir(parents=True, exist_ok=True)
 
         paper_spec: Dict[str, Any] = {}
-        if self.spec_path is not None:
+        adaptive_checkpoint_manifest: Optional[Dict[str, Any]] = None
+        adaptive_checkpoint_spec: Optional[Dict[str, Any]] = None
+        if (
+            self.adaptive_spec_manifest_path is not None
+            and (not self.force_overwrite or self.spec_path is None)
+        ):
+            try:
+                adaptive_checkpoint_manifest = json.loads(
+                    self.adaptive_spec_manifest_path.read_text(encoding="utf-8")
+                )
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    "Adaptive checkpoint is not valid JSON: "
+                    f"{self.adaptive_spec_manifest_path}"
+                ) from exc
+            embedded_spec = (
+                adaptive_checkpoint_manifest.get("spec")
+                if isinstance(adaptive_checkpoint_manifest, dict)
+                else None
+            )
+            if not isinstance(embedded_spec, dict):
+                raise ValueError(
+                    "Adaptive checkpoint does not contain an embedded spec: "
+                    f"{self.adaptive_spec_manifest_path}"
+                )
+            spec_format = embedded_spec.get("format")
+            spec_content = embedded_spec.get("content")
+            if (
+                not isinstance(spec_format, str)
+                or not isinstance(spec_content, str)
+                or spec_format.casefold() not in {"yaml", "yml", "json"}
+            ):
+                raise ValueError(
+                    "Adaptive checkpoint contains an invalid embedded spec: "
+                    f"{self.adaptive_spec_manifest_path}"
+                )
+            try:
+                adaptive_checkpoint_spec = (
+                    json.loads(spec_content)
+                    if spec_format.casefold() == "json"
+                    else yaml.safe_load(spec_content) or {}
+                )
+            except (json.JSONDecodeError, yaml.YAMLError) as exc:
+                raise ValueError(
+                    "Adaptive checkpoint contains an invalid embedded spec: "
+                    f"{self.adaptive_spec_manifest_path}"
+                ) from exc
+            if not isinstance(adaptive_checkpoint_spec, dict):
+                raise ValueError(
+                    "Adaptive checkpoint embedded spec must contain a mapping: "
+                    f"{self.adaptive_spec_manifest_path}"
+                )
+            paper_spec = adaptive_checkpoint_spec
+        elif self.spec_path is not None:
             if not self.spec_path.exists():
                 raise FileNotFoundError(f"Paper spec file not found: {self.spec_path}")
             if self.spec_path.suffix.lower() not in {".yaml", ".yml", ".json"}:
                 raise ValueError("generate-questions --spec must point to a YAML paper spec")
             paper_spec = load_yaml_or_json_file(self.spec_path)
+        if paper_spec:
             spec_subjects = paper_spec.get("subjects") or [
                 {
                     "name": paper_spec.get("paper_title", input_file.stem),
@@ -2216,7 +2291,7 @@ class QuestionGenerator:
             markdown_text = ocr_result.full_markdown
             image_map = ocr_result.all_images
         else:
-            markdown_text = load_file_content(input_file)
+            markdown_text = load_chapter_text(input_file)
         if not markdown_text.strip():
             raise ValueError(f"Chapter input has no readable content: {input_file}")
 
@@ -2246,6 +2321,7 @@ class QuestionGenerator:
         prompt_dir.mkdir(parents=True, exist_ok=True)
         master_cache_dir = prompt_dir.parent / "masters"
         master_cache_key: Optional[str] = None
+        chunk_request_keys: Dict[Path, str] = {}
 
         def generate_for_languages(
             languages: List[str],
@@ -2254,6 +2330,7 @@ class QuestionGenerator:
             *,
             request_question_count: int | None = None,
             request_question_type_contract: str | None = None,
+            chunk_cache_path: Optional[Path] = None,
         ) -> str:
             nonlocal master_cache_key
             requested_count = (
@@ -2299,26 +2376,35 @@ class QuestionGenerator:
                 "english"
             ]
             cache_path: Optional[Path] = None
+            request_digest = hashlib.sha256()
+            request_digest.update(system_instruction.encode("utf-8"))
+            request_digest.update(prompt_text.encode("utf-8"))
+            request_digest.update(
+                type(self.communicator).__qualname__.encode("utf-8")
+            )
+            request_digest.update(
+                str(getattr(self.communicator, "model_name", "")).encode("utf-8")
+            )
+            for image in batch_images:
+                request_digest.update(image.reference_id.encode("utf-8"))
+                image_bytes = image.to_bytes()
+                if image_bytes is not None:
+                    request_digest.update(image_bytes)
+                else:
+                    request_digest.update(str(image.source).encode("utf-8"))
+            request_sha256 = request_digest.hexdigest()
+            snapshot_path = prompt_dir / f"{output_stem}_{label}_prompt.md"
+            if chunk_cache_path is not None:
+                chunk_request_keys[chunk_cache_path] = request_sha256
             if is_english_master:
-                cache_digest = hashlib.sha256()
-                cache_digest.update(system_instruction.encode("utf-8"))
-                cache_digest.update(prompt_text.encode("utf-8"))
-                cache_digest.update(
-                    type(self.communicator).__qualname__.encode("utf-8")
-                )
-                cache_digest.update(
-                    str(getattr(self.communicator, "model_name", "")).encode("utf-8")
-                )
-                for image in batch_images:
-                    cache_digest.update(image.reference_id.encode("utf-8"))
-                    image_bytes = image.to_bytes()
-                    if image_bytes is not None:
-                        cache_digest.update(image_bytes)
-                    else:
-                        cache_digest.update(str(image.source).encode("utf-8"))
-                master_cache_key = cache_digest.hexdigest()
-                cache_path = master_cache_dir / f"{output_stem}.json"
-                if cache_path.is_file() and not self.force_overwrite:
+                master_cache_key = request_sha256
+                if chunk_cache_path is None:
+                    cache_path = master_cache_dir / f"{output_stem}.json"
+                if (
+                    cache_path is not None
+                    and cache_path.is_file()
+                    and not self.force_overwrite
+                ):
                     cache_payload = json.loads(cache_path.read_text(encoding="utf-8"))
                     if cache_payload.get("cache_key") == master_cache_key:
                         cached_artifact = cache_payload.get("artifact")
@@ -2329,9 +2415,50 @@ class QuestionGenerator:
                         logger.info("Reusing unchanged English master: %s", cache_path)
                         return cached_artifact
 
+            if chunk_cache_path is not None:
+                chunk_metadata_path = chunk_cache_path.with_suffix(".json")
+                if (
+                    chunk_cache_path.is_symlink()
+                    or chunk_metadata_path.is_symlink()
+                ):
+                    raise ValueError(
+                        "Refusing to use a symlink as a question-type chunk "
+                        f"checkpoint: {chunk_cache_path}"
+                    )
+                if (
+                    not self.force_overwrite
+                    and chunk_cache_path.is_file()
+                    and chunk_metadata_path.is_file()
+                ):
+                    try:
+                        chunk_metadata = json.loads(
+                            chunk_metadata_path.read_text(encoding="utf-8")
+                        )
+                        cached_chunk = chunk_cache_path.read_text(encoding="utf-8")
+                    except (OSError, json.JSONDecodeError) as exc:
+                        logger.warning(
+                            "Ignoring invalid question-type chunk checkpoint %s: %s",
+                            chunk_metadata_path,
+                            exc,
+                        )
+                    else:
+                        if (
+                            isinstance(chunk_metadata, dict)
+                            and chunk_metadata.get("prompt_sha256")
+                            == request_sha256
+                            and chunk_metadata.get("artifact_sha256")
+                            == hashlib.sha256(
+                                cached_chunk.encode("utf-8")
+                            ).hexdigest()
+                        ):
+                            logger.info(
+                                "Reusing completed question-type chunk: %s",
+                                chunk_cache_path,
+                            )
+                            return cached_chunk
+
             multimodal_batch = MultimodalBatch(text=prompt_text, images=batch_images)
             extension = intermediate_ext if self.output_format == "pdf" else "xml"
-            snapshot_path = prompt_dir / f"{output_stem}_{label}_prompt.md"
             write_prompt_snapshot(snapshot_path, system_instruction, multimodal_batch)
             generated = self.communicator.generate(
                 system_instruction=system_instruction,
@@ -2386,11 +2513,18 @@ class QuestionGenerator:
                 ),
             )
             all_output_paths: List[Path] = []
-            adaptive_manifest_path: Optional[Path] = (
-                paper_dir / f"{generation_stem}_question_types.json"
-                if adaptive_type_profile
-                else None
-            )
+            adaptive_manifest_path: Optional[Path] = None
+            if adaptive_type_profile:
+                adaptive_manifest_path = (
+                    self.adaptive_spec_manifest_path
+                    if adaptive_checkpoint_manifest is not None
+                    else paper_dir / f"{generation_stem}_question_types.json"
+                )
+                if adaptive_manifest_path.parent.resolve() != paper_dir.resolve():
+                    raise ValueError(
+                        "Adaptive checkpoint must be in the chapter output directory: "
+                        f"{adaptive_manifest_path}"
+                    )
             reused_adaptive_manifest = False
             previous_adaptive_manifest: Dict[str, Any] = {}
             if (
@@ -2419,12 +2553,19 @@ class QuestionGenerator:
                         in {"in_progress", "completed"}
                         and saved_manifest.get("target_questions")
                         == generation_question_count
-                        and saved_manifest.get("spec_sha256")
-                        == hashlib.sha256(
-                            self.spec_path.read_bytes()
-                        ).hexdigest()
-                        if self.spec_path is not None
-                        else False
+                        and (
+                            (
+                                self.adaptive_spec_manifest_path is not None
+                                and isinstance(saved_manifest.get("spec"), dict)
+                            )
+                            or (
+                                self.spec_path is not None
+                                and saved_manifest.get("spec_sha256")
+                                == hashlib.sha256(
+                                    self.spec_path.read_bytes()
+                                ).hexdigest()
+                            )
+                        )
                     )
                     manifest_matches = (
                         manifest_matches
@@ -2624,11 +2765,23 @@ class QuestionGenerator:
                         language.strip().casefold()
                         for language in self.translate_to
                     ],
-                    "spec_sha256": hashlib.sha256(
-                        self.spec_path.read_bytes()
-                    ).hexdigest()
-                    if self.spec_path is not None
-                    else None,
+                    "spec": (
+                        adaptive_checkpoint_manifest.get("spec")
+                        if adaptive_checkpoint_manifest is not None
+                        else {
+                            "format": self.spec_path.suffix.lower().lstrip("."),
+                            "content": self.spec_path.read_text(encoding="utf-8"),
+                        }
+                        if self.spec_path is not None
+                        else None
+                    ),
+                    "spec_sha256": (
+                        adaptive_checkpoint_manifest.get("spec_sha256")
+                        if adaptive_checkpoint_manifest is not None
+                        else hashlib.sha256(self.spec_path.read_bytes()).hexdigest()
+                        if self.spec_path is not None
+                        else None
+                    ),
                     "source_sha256": hashlib.sha256(
                         markdown_text.encode("utf-8")
                     ).hexdigest(),
@@ -2697,25 +2850,228 @@ class QuestionGenerator:
                     else False
                 )
 
-                def require_type_count(artifact: str, label: str) -> None:
-                    try:
-                        root = ET.fromstring(
-                            fix_and_inject_moodle_xml(artifact, image_map)
+                def save_failed_type_artifact(
+                    artifact: str,
+                    output_stem: str,
+                ) -> Path:
+                    digest = hashlib.sha256(
+                        artifact.encode("utf-8")
+                    ).hexdigest()[:12]
+                    failed_directory = paper_dir / ".failed"
+                    if failed_directory.is_symlink():
+                        raise ValueError(
+                            "Refusing to save a failed XML artifact through a "
+                            f"symlink: {failed_directory}"
                         )
+                    failed_path = failed_directory / (
+                        f"{output_stem}_failed_{digest}.xml"
+                    )
+                    write_text_atomically(failed_path, artifact)
+                    return failed_path
+
+                def require_type_count(
+                    artifact: str,
+                    label: str,
+                    expected_count: Optional[int] = None,
+                    output_stem: Optional[str] = None,
+                ) -> str:
+                    expected = (
+                        type_question_count
+                        if expected_count is None
+                        else expected_count
+                    )
+                    diagnostic_stem = output_stem or type_generation_stem
+                    candidate = fix_and_inject_moodle_xml(artifact, image_map)
+                    try:
+                        root = ET.fromstring(candidate)
                     except ET.ParseError as exc:
+                        failed_path = save_failed_type_artifact(
+                            candidate, diagnostic_stem
+                        )
                         raise ValueError(
                             f"Generated {label} for question type '{type_name}' "
-                            "is not valid Moodle XML."
+                            "is not valid Moodle XML. Failed artifact saved to "
+                            f"{failed_path}."
                         ) from exc
                     actual_count = sum(
                         node.tag == "question" and node.get("type") != "category"
                         for node in root
                     )
-                    if actual_count != type_question_count:
+                    if root.tag != "quiz" or actual_count != expected:
+                        failed_path = save_failed_type_artifact(
+                            candidate, diagnostic_stem
+                        )
                         raise ValueError(
                             f"Generated {actual_count} questions for type "
-                            f"'{type_name}', expected exactly {type_question_count}."
+                            f"'{type_name}', expected exactly {expected}, or the "
+                            f"document root was not <quiz>. Failed artifact saved "
+                            f"to {failed_path}."
                         )
+                    return candidate
+
+                def generate_question_type_artifact(
+                    languages: List[str],
+                    output_stem: str,
+                    label: str,
+                    *,
+                    request_question_count: int,
+                    request_question_type_contract: str,
+                ) -> str:
+                    if (
+                        not self.split_large_question_types
+                        or request_question_count <= self.question_type_chunk_size
+                    ):
+                        return generate_for_languages(
+                            languages,
+                            output_stem,
+                            label,
+                            request_question_count=request_question_count,
+                            request_question_type_contract=(
+                                request_question_type_contract
+                            ),
+                        )
+
+                    chunk_counts = []
+                    remaining = request_question_count
+                    while remaining:
+                        chunk_count = min(
+                            remaining, self.question_type_chunk_size
+                        )
+                        chunk_counts.append(chunk_count)
+                        remaining -= chunk_count
+
+                    chunk_directory = (
+                        paper_dir / ".question_type_chunks" / output_stem
+                    )
+                    if (
+                        chunk_directory.parent.is_symlink()
+                        or chunk_directory.is_symlink()
+                    ):
+                        raise ValueError(
+                            "Refusing a symlink in the question-type chunk "
+                            f"checkpoint path: {chunk_directory}"
+                        )
+                    chunk_directory.mkdir(parents=True, exist_ok=True)
+                    merged_root = ET.Element("quiz")
+                    for chunk_number, chunk_count in enumerate(
+                        chunk_counts, start=1
+                    ):
+                        chunk_stem = (
+                            f"{output_stem}_part_{chunk_number:03d}"
+                        )
+                        chunk_label = (
+                            f"{label}_part_{chunk_number:03d}"
+                        )
+                        chunk_cache_path = (
+                            chunk_directory
+                            / f"{chunk_label}.xml"
+                        )
+                        chunk_contract = build_question_type_contract(
+                            {
+                                "question_types": {
+                                    "mode": "exact",
+                                    "types": [
+                                        {
+                                            "type": type_entry["id"],
+                                            "count": chunk_count,
+                                        }
+                                    ],
+                                }
+                            },
+                            self.mcq_types_path,
+                            chunk_count,
+                        )
+                        logger.info(
+                            "Generating question type %s in chunk %s/%s "
+                            "(%s questions).",
+                            type_name,
+                            chunk_number,
+                            len(chunk_counts),
+                            chunk_count,
+                        )
+                        chunk_artifact = generate_for_languages(
+                            languages,
+                            chunk_stem,
+                            chunk_label,
+                            request_question_count=chunk_count,
+                            request_question_type_contract=chunk_contract,
+                            chunk_cache_path=chunk_cache_path,
+                        )
+                        try:
+                            normalized_chunk = require_type_count(
+                                chunk_artifact,
+                                f"{label} chunk {chunk_number}",
+                                expected_count=chunk_count,
+                                output_stem=chunk_stem,
+                            )
+                        except ValueError:
+                            for stale_path in (
+                                chunk_cache_path,
+                                chunk_cache_path.with_suffix(".json"),
+                            ):
+                                if stale_path.is_file():
+                                    stale_path.unlink()
+                            raise
+
+                        write_text_atomically(
+                            chunk_cache_path, normalized_chunk
+                        )
+                        write_json_atomically(
+                            chunk_cache_path.with_suffix(".json"),
+                            {
+                                "prompt_sha256": chunk_request_keys[
+                                    chunk_cache_path
+                                ],
+                                "artifact_sha256": hashlib.sha256(
+                                    normalized_chunk.encode("utf-8")
+                                ).hexdigest(),
+                            },
+                        )
+                        chunk_root = ET.fromstring(normalized_chunk)
+                        for node in chunk_root:
+                            if not (
+                                node.tag == "question"
+                                and node.get("type") == "category"
+                            ):
+                                merged_root.append(node)
+                    return ET.tostring(merged_root, encoding="unicode")
+
+                def cleanup_type_chunk_artifacts(output_stem: str) -> None:
+                    chunk_directory = (
+                        paper_dir / ".question_type_chunks" / output_stem
+                    )
+                    if chunk_directory.parent.is_symlink():
+                        raise ValueError(
+                            "Refusing to clean question-type chunks through a "
+                            f"symlink: {chunk_directory.parent}"
+                        )
+                    if not chunk_directory.exists():
+                        return
+                    if chunk_directory.is_symlink() or not chunk_directory.is_dir():
+                        raise ValueError(
+                            "Refusing to clean unexpected question-type chunk "
+                            f"path: {chunk_directory}"
+                        )
+                    for chunk_path in chunk_directory.iterdir():
+                        if (
+                            chunk_path.is_symlink()
+                            or not chunk_path.is_file()
+                            or re.fullmatch(
+                                r"(?:generation|english_master)_part_\d{3}\."
+                                r"(?:xml|json)",
+                                chunk_path.name,
+                            )
+                            is None
+                        ):
+                            raise ValueError(
+                                "Refusing to clean unexpected question-type "
+                                f"chunk artifact: {chunk_path}"
+                            )
+                        chunk_path.unlink()
+                    chunk_directory.rmdir()
+                    parent_directory = chunk_directory.parent
+                    if not any(parent_directory.iterdir()):
+                        parent_directory.rmdir()
 
                 translation_outputs = [
                     (
@@ -2734,7 +3090,7 @@ class QuestionGenerator:
                     for _, path in translation_outputs
                 )
                 type_english_master = (
-                    generate_for_languages(
+                    generate_question_type_artifact(
                         ["english"],
                         type_english_stem,
                         "english_master",
@@ -2749,7 +3105,7 @@ class QuestionGenerator:
                     type_raw_output = None
                     all_output_paths.append(primary_path)
                 else:
-                    type_raw_output = generate_for_languages(
+                    type_raw_output = generate_question_type_artifact(
                         self.languages,
                         type_generation_stem,
                         "generation",
@@ -2894,6 +3250,8 @@ class QuestionGenerator:
 
                 rendered_names.update(path.name for path in all_output_paths)
                 persist_adaptive_progress()
+                cleanup_type_chunk_artifacts(type_generation_stem)
+                cleanup_type_chunk_artifacts(type_english_stem)
 
                 logger.info(
                     "Saved separate question-type output for %s (%s questions).",
@@ -2927,6 +3285,7 @@ class QuestionGenerator:
                 elapsed,
                 elapsed / 60.0,
             )
+            record_chapter_outputs(input_file, markdown_text, all_output_paths)
             return all_output_paths
 
         english_master = (
@@ -3088,7 +3447,9 @@ class QuestionGenerator:
             elapsed / 60.0,
         )
         if self.translate_to:
+            record_chapter_outputs(input_file, markdown_text, all_output_paths)
             return all_output_paths
+        record_chapter_outputs(input_file, markdown_text, primary_paths)
         if self.output_format == "pdf":
             return primary_paths[0]
         if self.num_papers > 1:
@@ -3096,16 +3457,14 @@ class QuestionGenerator:
         return primary_paths[0]
 
     def process_directory(self, input_dir: Path, output_dir: Path) -> List[Path]:
-        """Processes all chapter PDFs and MDs in an input directory."""
+        """Processes chapter PDF, Markdown and YAML syllabus inputs."""
         input_dir = Path(input_dir).resolve()
         source_files = [
             f for f in input_dir.rglob("*")
-            if f.suffix.lower() in [".pdf", ".md"]
-            and not f.name.startswith("sliced_")
-            and not f.name.startswith("temp_")
+            if is_chapter_source(f)
         ]
         if not source_files:
-            logger.warning(f"No valid chapter files (.pdf, .md) found in {input_dir}")
+            logger.warning(f"No valid chapter files (.pdf, .md, .yaml, .yml) found in {input_dir}")
             return []
 
         directory_start = time.perf_counter()

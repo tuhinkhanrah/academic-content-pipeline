@@ -256,6 +256,11 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument("--instruction-file", type=Path, default=None, help="Optional instruction file to pass to extraction.")
     parser.add_argument("--dry-run", action="store_true", help="Only print the commands without executing them.")
     parser.add_argument("--force", action="store_true", help="Re-run extraction even when the target XML already exists.")
+    parser.add_argument(
+        "--rebuild-combined-xml",
+        action="store_true",
+        help="Rebuild hierarchical combined Moodle XML after successful extraction.",
+    )
     parser.add_argument("--resume", action="store_true", help="Resume extraction from per-PDF batch checkpoints.")
     parser.add_argument(
         "--replace-pages",
@@ -289,6 +294,11 @@ def main(argv: List[str] | None = None) -> int:
         scan_root = resolve_subtree(source_root, args.subtree)
     except ValueError as exc:
         parser.error(str(exc))
+    combined_output_root = (
+        output_root / scan_root.relative_to(source_root)
+        if args.subtree is not None
+        else output_root
+    )
 
     output_root.mkdir(parents=True, exist_ok=True)
 
@@ -377,7 +387,8 @@ def main(argv: List[str] | None = None) -> int:
                 for input_pdf, output_xml in skipped_files:
                     print(f"  - Input: {input_pdf}")
                     print(f"    Output: {output_xml}")
-        rebuild_mirrored_combined_xml(output_root)
+        if args.rebuild_combined_xml:
+            rebuild_mirrored_combined_xml(combined_output_root)
         return 0
 
     with ThreadPoolExecutor(max_workers=args.parallel_workers) as executor:
@@ -408,7 +419,8 @@ def main(argv: List[str] | None = None) -> int:
             for input_pdf, output_xml in skipped_files:
                 print(f"  - Input: {input_pdf}")
                 print(f"    Output: {output_xml}")
-    rebuild_mirrored_combined_xml(output_root)
+    if args.rebuild_combined_xml:
+        rebuild_mirrored_combined_xml(combined_output_root)
     return 0
 
 

@@ -28,6 +28,9 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Iterable, List
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from academic_content_pipeline.chapter_sources import is_chapter_source
+
 
 def normalize_standard(value: str) -> str:
     value = value.strip().lower()
@@ -79,11 +82,7 @@ def infer_metadata_from_path(input_path: Path) -> tuple[str, List[str]]:
 
 def iter_source_files(source_root: Path) -> Iterable[Path]:
     for path in sorted(source_root.rglob("*")):
-        if (
-            path.is_file()
-            and path.suffix.lower() in {".pdf", ".md"}
-            and not path.name.startswith(("sliced_", "temp_"))
-        ):
+        if is_chapter_source(path):
             yield path
 
 
@@ -229,7 +228,7 @@ def execute_command(command: List[str], input_path: Path) -> int:
 
 def main(argv: List[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Generate or re-render mirrored tutorials.")
-    parser.add_argument("--source-root", type=Path, required=True, help="Root containing PDF/Markdown sources, or HTML files with --render-pdf.")
+    parser.add_argument("--source-root", type=Path, required=True, help="Root containing PDF/Markdown/YAML chapter sources, or HTML files with --render-pdf.")
     parser.add_argument("--output-root", type=Path, default=None, help="Root for mirrored tutorials, stored in per-source folders.")
     parser.add_argument(
         "--mode",

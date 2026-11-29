@@ -218,7 +218,7 @@ class MoodleCombinerTests(unittest.TestCase):
                     quiz = ET.parse(combined_path(output)).getroot()
                     self.assertEqual(quiz[1].findtext("name/text"), task)
 
-    def test_mirrored_runners_combine_after_jobs_and_not_on_dry_run_or_failure(self):
+    def test_mirrored_runners_rebuild_combined_xml_only_when_requested(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
             source = root / "source"
@@ -248,6 +248,11 @@ class MoodleCombinerTests(unittest.TestCase):
                     self.assertEqual(runner.main(args + ["--dry-run"]), 0)
                     self.assertFalse(combined_path(output).exists())
                     self.assertEqual(runner.main(args), 0)
+                    if runner is papers:
+                        self.assertTrue(combined_path(output).exists())
+                    else:
+                        self.assertFalse(combined_path(output).exists())
+                        self.assertEqual(runner.main(args + ["--rebuild-combined-xml"]), 0)
                     quiz = ET.parse(combined_path(output)).getroot()
                     self.assertEqual(len([q for q in quiz if q.get("type") != "category"]), 2)
                     self.assertTrue(combined_path(output / "first").exists())
@@ -256,6 +261,25 @@ class MoodleCombinerTests(unittest.TestCase):
                     with patch.object(runner, method, return_value=1):
                         self.assertNotEqual(runner.main(args + ["--force"]), 0)
                     self.assertEqual(combined_path(output).read_bytes(), before)
+
+    def test_manual_combiner_cli_can_target_output_subtree(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+        import rebuild_combined_moodle_xml
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            output_root = Path(temporary_directory)
+            subtree = output_root / "class12"
+            subtree.mkdir()
+            with patch.object(
+                rebuild_combined_moodle_xml, "rebuild_mirrored_combined_xml"
+            ) as rebuild:
+                self.assertEqual(
+                    rebuild_combined_moodle_xml.main([
+                        "--output-root", str(output_root), "--subtree", "class12"
+                    ]),
+                    0,
+                )
+            rebuild.assert_called_once_with(subtree)
 
 
 if __name__ == "__main__":

@@ -40,6 +40,7 @@ class ChapterCategoryMigrationTests(unittest.TestCase):
                 "files": [name, translated], "completed_files": [name, translated],
                 "languages": ["english"], "translate_to": ["hindi"],
                 "spec_sha256": hashlib.sha256(spec.read_bytes()).hexdigest(),
+                "spec": {"format": "yaml", "content": spec.read_text(encoding="utf-8")},
             }), encoding="utf-8")
             top = "chapterwise-question-bank"
             backup = root / "backup"
@@ -69,8 +70,11 @@ class ChapterCategoryMigrationTests(unittest.TestCase):
             self.assertTrue(has_valid_adaptive_output_manifest(*args))
             original_spec = spec.read_bytes()
             spec.write_text("example: false", encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "settings differ"):
-                has_valid_adaptive_output_manifest(*args)
+            self.assertTrue(has_valid_adaptive_output_manifest(*args))
+            legacy_manifest = json.loads(checkpoint.read_text(encoding="utf-8"))
+            legacy_manifest.pop("spec")
+            checkpoint.write_text(json.dumps(legacy_manifest), encoding="utf-8")
+            self.assertTrue(has_valid_adaptive_output_manifest(*args))
             spec.write_bytes(original_spec)
             xml.write_bytes(xml.read_bytes().replace(b"A & B", b"C & D"))
             with self.assertRaisesRegex(ValueError, "integrity mismatch"):

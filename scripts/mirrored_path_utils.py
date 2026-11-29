@@ -25,6 +25,6 @@ def rebuild_mirrored_combined_xml(output_root: Path) -> None:
         combined = rebuild_combined_xml(output_root)
     except (OSError, UnicodeError, ValueError) as exc:
         raise ValueError(
-            f"Generation finished, but combined Moodle XML could not be rebuilt: {exc}"
+            f"Processing finished, but combined Moodle XML could not be rebuilt: {exc}"
         ) from exc
     print(f"Rebuilt {len(combined)} combined Moodle XML file(s).")
