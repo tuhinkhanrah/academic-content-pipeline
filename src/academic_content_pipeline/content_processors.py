@@ -34,12 +34,17 @@ from .mistral_ocr import MistralOCREngine
 from .chapter_output_integrity import check_chapter_records
 from .chapter_sources import chapter_metadata, is_chapter_source, load_chapter_text, record_chapter_outputs
 from .moodle_categories import build_category_path, remove_moodle_categories, set_moodle_category
+from .grading_rules import moodle_grading_instructions, moodle_grading_rule, validate_single_choice_xml
+from .extraction_grading import apply_extraction_grading, load_extraction_grading
+from .assessment_grading import finalize_generated_grading, generation_grading_contract, grading_policies
 from .output_renderers import OutputRenderer
 from .reference_paper import (
     prepare_reference, prepare_reference_storage, reference_fingerprint, reference_guidance,
 )
 from .resource_paths import resource_path
 from .pipeline_utils import (
+    LANGUAGE_CATALOG_PATH,
+    LANGUAGE_RULES_PATH,
     assemble_prompt_files,
     build_language_instructions,
     configuration_differences,
@@ -638,14 +643,45 @@ def build_subject_difficulty_contract(
     return "\n".join(lines)
 
 
+def _question_type_entries(registry_path: Path) -> list[dict]:
+    """Load question-type allocations from the current catalog format."""
+    registry = load_yaml_or_json_file(Path(registry_path))
+    entries = registry.get("question-types") if isinstance(registry, dict) else None
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("Question-type catalog must contain a nonempty question-types list.")
+    return [
+        {**entry, "display_name": entry.get("display-name", entry["name"])}
+        for entry in entries
+    ]
+
+
+def _validate_chapter_grading_support(
+    spec: Dict[str, Any], output_format: str
+) -> Optional[Dict[str, Any]]:
+    profiles = spec.get("grading_profiles")
+    if profiles is None:
+        config = spec.get("question_types")
+        if output_format.lower() == "xml" and isinstance(config, dict) and config.get("mode") == "adaptive":
+            raise ValueError("Adaptive chapter XML requires explicit grading_profiles.")
+        return None
+    if not isinstance(profiles, list) or not profiles or any(
+        not isinstance(profile, dict) or "mode" not in profile for profile in profiles
+    ):
+        raise ValueError("grading_profiles must be a non-empty list of grading rules with explicit modes.")
+    if output_format.lower() != "xml":
+        return None
+    for profile in profiles:
+        moodle_grading_rule(profile)
+    return profiles[0] if len(profiles) == 1 and profiles[0]["mode"] == "single-choice" else None
+
+
 def build_question_type_contract(
     spec_data: Dict[str, Any],
     registry_path: Path,
     max_questions: int,
 ) -> str:
     """Resolve question-type configuration into an explicit AI contract."""
-    registry = load_yaml_or_json_file(Path(registry_path))
-    entries = registry.get("mcq_types", [])
+    entries = _question_type_entries(registry_path)
     by_key = {entry["id"]: entry for entry in entries}
     by_key.update({entry["name"]: entry for entry in entries})
     config = spec_data.get("question_types")
@@ -682,7 +718,7 @@ def build_question_type_contract(
         if type_key in forbidden:
             continue
         if type_key not in by_key:
-            raise ValueError(f"Unknown MCQ type: {type_key}")
+            raise ValueError(f"Unknown question type: {type_key}")
         entry = by_key[type_key]
         if entry["name"] in forbidden or entry["id"] in forbidden:
             continue
@@ -757,8 +793,7 @@ def resolve_separate_question_type_allocations(
             "to be a non-empty list of {type, count} entries."
         )
 
-    registry = load_yaml_or_json_file(Path(registry_path))
-    entries = registry.get("mcq_types", [])
+    entries = _question_type_entries(registry_path)
     by_key = {entry["id"]: entry for entry in entries}
     by_key.update({entry["name"]: entry for entry in entries})
 
@@ -773,7 +808,7 @@ def resolve_separate_question_type_allocations(
         if not isinstance(type_key, str):
             raise ValueError("Question type names and IDs must be strings.")
         if type_key not in by_key:
-            raise ValueError(f"Unknown MCQ type: {type_key}")
+            raise ValueError(f"Unknown question type: {type_key}")
         entry = by_key[type_key]
         type_name = entry["name"]
         if type_name in seen_types:
@@ -816,8 +851,7 @@ def resolve_adaptive_question_type_profile(
             "{type, weight} entries."
         )
 
-    registry = load_yaml_or_json_file(Path(registry_path))
-    entries = registry.get("mcq_types", [])
+    entries = _question_type_entries(registry_path)
     by_key = {entry["id"]: entry for entry in entries}
     by_key.update({entry["name"]: entry for entry in entries})
 
@@ -830,7 +864,7 @@ def resolve_adaptive_question_type_profile(
             raise ValueError("Each adaptive question type must include a string 'type'.")
         type_key = allocation["type"]
         if type_key not in by_key:
-            raise ValueError(f"Unknown MCQ type: {type_key}")
+            raise ValueError(f"Unknown question type: {type_key}")
         entry = by_key[type_key]
         type_name = entry["name"]
         if type_name in seen_types:
@@ -1123,6 +1157,7 @@ class QuestionPaperExtractor:
         replace_pages: Optional[List[int]] = None,
         top_category: Optional[str] = None,
         source_root: Optional[Path] = None,
+        grading_profile: Optional[Path] = None,
     ):
         self.communicator = communicator
         self.page_check_communicator = page_check_communicator or communicator
@@ -1147,6 +1182,9 @@ class QuestionPaperExtractor:
         self.footer_text = footer_text or ""
         self.top_category = top_category
         self.source_root = source_root
+        if grading_profile is not None and self.output_format != "xml":
+            raise ValueError("A grading profile is supported only for XML extraction.")
+        self.grading_profile = load_extraction_grading(Path(grading_profile)) if grading_profile else None
         self.category_path: Optional[str] = None
 
     @staticmethod
@@ -1278,6 +1316,29 @@ class QuestionPaperExtractor:
         }
         if self.category_path is not None:
             configuration["category_path"] = self.category_path
+        if self.grading_profile is not None:
+            configuration["grading_contract_version"] = 2
+            configuration["grading_profile_sha256"] = hashlib.sha256(
+                json.dumps(self.grading_profile, sort_keys=True).encode("utf-8")
+            ).hexdigest()
+            prompt_paths = {
+                name: Path(value)
+                for name, value in self.rules_dict.items()
+                if name in {
+                    "main_prompt", "instruction_file", "xml_rules", "xml_extraction_rules",
+                    "reasoning_rules", "tags_rules", "templates",
+                } and value
+            }
+            prompt_paths.update({
+                "extraction_contract": PROMPTS_DIR / "core" / "extraction_contract.md",
+                "extraction_page_turn": PROMPTS_DIR / "core" / "extraction_page_turn.md",
+                "language_rules": LANGUAGE_RULES_PATH,
+                "language_catalog": LANGUAGE_CATALOG_PATH,
+                "ncert_exemplar": PROMPTS_DIR / "extractor" / "ncert_exemplar.md",
+            })
+            configuration["grading_prompt_sha256"] = {
+                name: self._sha256_file(path) for name, path in prompt_paths.items()
+            }
         return configuration
 
     @staticmethod
@@ -1409,7 +1470,14 @@ class QuestionPaperExtractor:
         ):
             raise ValueError("--replace-pages requires a valid 1-based inclusive page range.")
 
+        if self.output_format == "xml" and self.grading_profile is None:
+            logger.warning(
+                "No reviewed per-paper grading profile was supplied; extracted XML grading "
+                "and answer keys must be reviewed before import."
+            )
         source_sha256 = self._sha256_file(pdf_path)
+        if self.grading_profile is not None and self.grading_profile["source-sha256"] != source_sha256:
+            raise ValueError(f"Grading profile source-sha256 does not match {pdf_path.name}.")
         manifest = None
         if self.resume:
             if not manifest_path.is_file():
@@ -1494,6 +1562,19 @@ class QuestionPaperExtractor:
                     f"Cannot replace pages for {pdf_path.name}: the existing XML changed since its checkpoint."
                 )
         elif existing_output is not None and not self.force_overwrite:
+            if self.grading_profile is not None:
+                if not manifest_path.is_file():
+                    raise ValueError("Existing XML has no checkpoint for the requested grading profile.")
+                existing_manifest = self._load_extraction_manifest(manifest_path)
+                self._require_checkpoint_configuration(
+                    existing_manifest.get("configuration"), self._checkpoint_configuration(),
+                    pdf_path, "reuse",
+                )
+                if (
+                    existing_manifest.get("status") != "completed"
+                    or existing_manifest.get("final_sha256") != self._sha256_file(existing_output)
+                ):
+                    raise ValueError("Existing XML is not a verified completed extraction for this profile.")
             logger.info(f"⏭️ Skipping {pdf_path.name}: output already exists at {existing_output}")
             return existing_output
         elif (
@@ -1515,7 +1596,6 @@ class QuestionPaperExtractor:
                 )
         if existing_output is not None and self.force_overwrite:
             logger.info(f"🔄 Reprocessing {pdf_path.name}: force_overwrite enabled; the stable output will be replaced (existing output: {existing_output}).")
-
         logger.info(f"\n{'='*60}\n📄 [EXTRACT] Processing: {pdf_path.name}\n{'='*60}")
 
         # 1. Convert PDF to Markdown & extract isolated diagrams via Mistral OCR
@@ -1564,6 +1644,13 @@ class QuestionPaperExtractor:
             system_instruction += (
                 f"\n\n## NCERT Exemplar source-specific rules\n"
                 f"{ncert_prompt}"
+            )
+        if self.grading_profile is not None:
+            system_instruction += (
+                "\n\n## Reviewed paper grading\n"
+                "For each question, include exactly one <idnumber> containing the exact source "
+                "question number. Preserve the source option order. Do not invent missing questions, "
+                "options, or numerical answers. The reviewed key and scoring are applied separately."
             )
 
         pages_to_process = ocr_result.pages if hasattr(ocr_result, "pages") and ocr_result.pages else []
@@ -1667,6 +1754,9 @@ class QuestionPaperExtractor:
                     "schema_version": 1,
                     "status": "in_progress",
                     "operation": "full",
+                    "preserve_existing_output": bool(
+                        self.grading_profile is not None and existing_output is not None and self.force_overwrite
+                    ),
                     "source_pdf": pdf_path.name,
                     "source_sha256": source_sha256,
                     "configuration": configuration,
@@ -1695,11 +1785,17 @@ class QuestionPaperExtractor:
             all_questions_xml: List[str] = []
             output_filepath = paper_dir / f"{output_stem}.xml"
 
-            def write_current_output(current_record: Optional[Dict[str, Any]] = None) -> None:
+            def write_current_output(current_record: Optional[Dict[str, Any]] = None, *, complete: bool = False) -> None:
+                graded_nodes = (
+                    apply_extraction_grading(all_questions_xml, self.grading_profile, complete=complete)
+                    if self.grading_profile is not None else all_questions_xml
+                )
+                if manifest.get("preserve_existing_output") and not complete:
+                    return
                 combined_xml = (
                     '<?xml version="1.0" encoding="UTF-8"?>\n'
                     "<quiz>\n"
-                    + "\n".join(all_questions_xml)
+                    + "\n".join(graded_nodes)
                     + "\n</quiz>"
                 )
                 current_xml = fix_and_inject_moodle_xml(
@@ -1741,6 +1837,14 @@ class QuestionPaperExtractor:
                     else None
                 )
                 if valid_nodes is not None and len(valid_nodes) == record.get("question_count"):
+                    if self.grading_profile is not None:
+                        try:
+                            apply_extraction_grading(all_questions_xml + valid_nodes, self.grading_profile)
+                        except (ValueError, ET.ParseError) as exc:
+                            record["status"] = "failed"
+                            record["error"] = str(exc)
+                            write_json_atomically(manifest_path, manifest)
+                            raise
                     if ncert_prompt is not None:
                         try:
                             validate_ncert_exemplar_questions(all_questions_xml + valid_nodes)
@@ -1854,6 +1958,14 @@ class QuestionPaperExtractor:
                         record["error"] = str(exc)
                         write_json_atomically(manifest_path, manifest)
                         raise
+                if self.grading_profile is not None:
+                    try:
+                        apply_extraction_grading(all_questions_xml + valid_nodes, self.grading_profile)
+                    except (ValueError, ET.ParseError) as exc:
+                        record["status"] = "failed"
+                        record["error"] = str(exc)
+                        write_json_atomically(manifest_path, manifest)
+                        raise
                 if (
                     self.replace_pages
                     and batch_id in replacement_batch_ids
@@ -1907,7 +2019,7 @@ class QuestionPaperExtractor:
                 if self.rate_limit_delay > 0:
                     time.sleep(self.rate_limit_delay)
 
-            write_current_output()
+            write_current_output(complete=True)
             manifest["status"] = "completed"
             manifest["final_sha256"] = self._sha256_file(output_filepath)
             write_json_atomically(manifest_path, manifest)
@@ -1953,6 +2065,8 @@ class QuestionPaperExtractor:
 
     def process_directory(self, input_dir: Path, output_dir: Path) -> List[Path]:
         """Processes all PDFs in an input directory."""
+        if self.grading_profile is not None:
+            raise ValueError("A per-paper grading profile requires a single input file.")
         input_dir = Path(input_dir).resolve()
         pdf_files = [
             f for f in input_dir.rglob("*.pdf")
@@ -2016,7 +2130,7 @@ class QuestionGenerator:
         exam_duration_minutes: Optional[int] = None,
         spec_path: Optional[Path] = None,
         adaptive_spec_manifest_path: Optional[Path] = None,
-        mcq_types_path: Path = resource_path("catalogs/mcq_types.yaml"),
+        question_types_path: Path = resource_path("catalogs/question-types.yaml"),
         watermark_text: str = "",
         num_papers: int = 1,
         header_text: str = "",
@@ -2100,7 +2214,7 @@ class QuestionGenerator:
             if adaptive_spec_manifest_path
             else None
         )
-        self.mcq_types_path = Path(mcq_types_path)
+        self.question_types_path = Path(question_types_path)
 
     def process_file(
         self,
@@ -2112,6 +2226,7 @@ class QuestionGenerator:
     ) -> Path | List[Path]:
         """Synthesize questions from a PDF, Markdown, or structured YAML chapter."""
         input_file = Path(input_file).resolve()
+        rules_dict = dict(self.rules_dict)
         if not input_file.is_file():
             raise FileNotFoundError(f"Chapter input file not found: {input_file}")
 
@@ -2197,7 +2312,9 @@ class QuestionGenerator:
             if self.spec_path.suffix.lower() not in {".yaml", ".yml", ".json"}:
                 raise ValueError("generate-questions --spec must point to a YAML paper spec")
             paper_spec = load_yaml_or_json_file(self.spec_path)
+        chapter_grading = None
         if paper_spec:
+            chapter_grading = _validate_chapter_grading_support(paper_spec, self.output_format)
             spec_subjects = paper_spec.get("subjects") or [
                 {
                     "name": paper_spec.get("paper_title", input_file.stem),
@@ -2211,8 +2328,25 @@ class QuestionGenerator:
                 self.exam_duration_minutes,
             )
             if paper_spec.get("instruction_profile"):
-                self.rules_dict["instruction_profile"] = paper_spec["instruction_profile"]
-                self.rules_dict["instruction_file"] = None
+                rules_dict["instruction_profile"] = paper_spec["instruction_profile"]
+                rules_dict["instruction_file"] = None
+            if chapter_grading is not None:
+                profile = dict(paper_spec.get("instruction_profile") or {})
+                key = "generation_instructions" if "generation_instructions" in profile else "global_instructions"
+                profile[key] = [
+                    *profile.get(key, []),
+                    *moodle_grading_instructions(chapter_grading),
+                ]
+                rules_dict["instruction_profile"] = profile
+            elif self.output_format.lower() == "pdf" and paper_spec.get("grading_profiles"):
+                profile = dict(paper_spec.get("instruction_profile") or {})
+                key = "generation_instructions" if "generation_instructions" in profile else "global_instructions"
+                profile[key] = [
+                    *profile.get(key, []),
+                    "Configured chapter grading profiles: "
+                    + json.dumps(paper_spec["grading_profiles"], ensure_ascii=False, sort_keys=True),
+                ]
+                rules_dict["instruction_profile"] = profile
         else:
             paper_metadata = None
         generation_stem = build_generated_output_stem(
@@ -2250,7 +2384,7 @@ class QuestionGenerator:
             )
         question_type_contract = build_question_type_contract(
             paper_spec,
-            self.mcq_types_path,
+            self.question_types_path,
             generation_question_count,
         )
         question_type_config = paper_spec.get("question_types")
@@ -2262,7 +2396,7 @@ class QuestionGenerator:
         adaptive_type_profile = (
             resolve_adaptive_question_type_profile(
                 paper_spec,
-                self.mcq_types_path,
+                self.question_types_path,
             )
             if self.separate_by_question_type
             and question_type_mode == "adaptive"
@@ -2271,7 +2405,7 @@ class QuestionGenerator:
         separate_type_allocations = (
             resolve_separate_question_type_allocations(
                 paper_spec,
-                self.mcq_types_path,
+                self.question_types_path,
                 generation_question_count,
             )
             if self.separate_by_question_type
@@ -2297,11 +2431,15 @@ class QuestionGenerator:
 
         # 2. Assemble system prompt rules
         system_instruction = assemble_prompt_files(
-            self.rules_dict,
+            rules_dict,
             mode="generate-questions",
             output_format=self.output_format,
             pdf_engine=self.pdf_engine,
         )
+        if self.output_format == "xml":
+            if rules_dict.get("instruction_file") and not grading_policies(paper_spec):
+                raise ValueError("Verified XML generation with an instruction file requires --spec with structured scoring policies.")
+            system_instruction += "\n\n" + generation_grading_contract(paper_spec)
 
         duration_line = ""
         if paper_metadata is None and self.output_format == "pdf" and self.exam_duration_minutes is not None:
@@ -2323,6 +2461,34 @@ class QuestionGenerator:
         master_cache_key: Optional[str] = None
         chunk_request_keys: Dict[Path, str] = {}
 
+        def validate_generated_xml(artifact: str, expected_count: Optional[int]) -> str:
+            if not isinstance(artifact, str) or not artifact.strip():
+                raise ValueError("AI returned an empty XML response.")
+            if "<quiz>" in artifact and "</quiz>" not in artifact:
+                raise ValueError("Moodle XML has an unclosed <quiz> element.")
+            candidate = fix_and_inject_moodle_xml(artifact, image_map)
+            try:
+                root = ET.fromstring(candidate)
+            except ET.ParseError as exc:
+                raise ValueError(f"Malformed Moodle XML: {exc}") from exc
+            if root.tag != "quiz" or any(
+                node.tag != "question" or not node.get("type") for node in root
+            ):
+                raise ValueError("Moodle XML must contain only typed questions under <quiz>.")
+            count = sum(node.get("type") != "category" for node in root)
+            if not count:
+                raise ValueError("Moodle XML contains no questions.")
+            if expected_count is not None and count != expected_count:
+                raise ValueError(f"Generated {count} questions, expected exactly {expected_count}.")
+            if self.num_papers > 1 and count < generation_question_count:
+                raise ValueError(f"Generated {count} questions, expected at least {generation_question_count}.")
+            if chapter_grading is not None:
+                validate_single_choice_xml(root, chapter_grading)
+            elif grading_policies(paper_spec):
+                root = finalize_generated_grading(root, paper_spec)
+                candidate = ET.tostring(root, encoding="unicode")
+            return candidate
+
         def generate_for_languages(
             languages: List[str],
             output_stem: str,
@@ -2338,6 +2504,7 @@ class QuestionGenerator:
                 if request_question_count is None
                 else request_question_count
             )
+            expected_xml_count = requested_count if self.separate_by_question_type else None
             lang_instruction, lang_tags = build_language_instructions(
                 languages, output_format=self.output_format, pdf_engine=self.pdf_engine
             )
@@ -2409,11 +2576,18 @@ class QuestionGenerator:
                     if cache_payload.get("cache_key") == master_cache_key:
                         cached_artifact = cache_payload.get("artifact")
                         if not isinstance(cached_artifact, str) or not cached_artifact.strip():
-                            raise ValueError(
-                                f"English master cache is invalid: {cache_path}"
-                            )
-                        logger.info("Reusing unchanged English master: %s", cache_path)
-                        return cached_artifact
+                            if self.output_format != "xml":
+                                raise ValueError(f"English master cache is invalid: {cache_path}")
+                            logger.warning("Ignoring empty English master cache %s.", cache_path)
+                        else:
+                            try:
+                                if self.output_format == "xml":
+                                    cached_artifact = validate_generated_xml(cached_artifact, expected_xml_count)
+                            except ValueError as exc:
+                                logger.warning("Ignoring invalid English master cache %s: %s", cache_path, exc)
+                            else:
+                                logger.info("Reusing unchanged English master: %s", cache_path)
+                                return cached_artifact
 
             if chunk_cache_path is not None:
                 chunk_metadata_path = chunk_cache_path.with_suffix(".json")
@@ -2451,26 +2625,59 @@ class QuestionGenerator:
                                 cached_chunk.encode("utf-8")
                             ).hexdigest()
                         ):
-                            logger.info(
-                                "Reusing completed question-type chunk: %s",
-                                chunk_cache_path,
-                            )
-                            return cached_chunk
+                            try:
+                                cached_chunk = validate_generated_xml(cached_chunk, expected_xml_count)
+                            except ValueError as exc:
+                                logger.warning("Ignoring invalid question-type chunk %s: %s", chunk_cache_path, exc)
+                            else:
+                                logger.info(
+                                    "Reusing completed question-type chunk: %s",
+                                    chunk_cache_path,
+                                )
+                                return cached_chunk
 
             multimodal_batch = MultimodalBatch(text=prompt_text, images=batch_images)
             extension = intermediate_ext if self.output_format == "pdf" else "xml"
             write_prompt_snapshot(snapshot_path, system_instruction, multimodal_batch)
-            generated = self.communicator.generate(
-                system_instruction=system_instruction,
-                contents=multimodal_batch,
-                output_filename=f"{output_stem}.{extension}",
-                prompt_snapshot_path=snapshot_path,
-                purpose=f"generate chapter questions for {input_file.name} ({label}, {output_stem})",
-            )
-            if not generated or not generated.strip():
-                raise ValueError(
-                    f"AI returned an empty response for chapter input: {input_file}"
+            validation_attempts = 3 if self.output_format == "xml" else 1
+            for attempt in range(1, validation_attempts + 1):
+                generated = self.communicator.generate(
+                    system_instruction=system_instruction,
+                    contents=multimodal_batch,
+                    output_filename=f"{output_stem}.{extension}",
+                    prompt_snapshot_path=snapshot_path,
+                    purpose=f"generate chapter questions for {input_file.name} ({label}, {output_stem})",
                 )
+                if self.output_format != "xml":
+                    if not generated or not generated.strip():
+                        raise ValueError(f"AI returned an empty response for chapter input: {input_file}")
+                    break
+                try:
+                    generated = validate_generated_xml(generated, expected_xml_count)
+                    break
+                except ValueError as exc:
+                    artifact = generated if isinstance(generated, str) else repr(generated)
+                    digest = hashlib.sha256(artifact.encode("utf-8")).hexdigest()[:12]
+                    failed_directory = paper_dir / ".failed"
+                    if failed_directory.is_symlink():
+                        raise ValueError(f"Refusing to save a failed XML artifact through a symlink: {failed_directory}") from exc
+                    failed_path = failed_directory / f"{output_stem}_failed_{digest}.xml"
+                    write_text_atomically(failed_path, artifact)
+                    logger.warning(
+                        "Invalid generated XML for %s (attempt %d/%d): %s; saved to %s",
+                        output_stem, attempt, validation_attempts, exc, failed_path,
+                    )
+                    if attempt == validation_attempts:
+                        raise ValueError(
+                            f"Generated XML failed validation after {validation_attempts} attempts: {exc}. "
+                            f"Failed artifact saved to {failed_path}."
+                        ) from exc
+                    multimodal_batch = MultimodalBatch(
+                        text=prompt_text + f"\n\nThe previous response failed XML validation: {exc}. "
+                        "Return the complete corrected Moodle XML document.",
+                        images=batch_images,
+                    )
+                    write_prompt_snapshot(snapshot_path, system_instruction, multimodal_batch)
             if cache_path is not None and master_cache_key is not None:
                 cache_path.parent.mkdir(parents=True, exist_ok=True)
                 temporary_cache_path = cache_path.with_suffix(".json.tmp")
@@ -2826,7 +3033,7 @@ class QuestionGenerator:
                             ],
                         }
                     },
-                    self.mcq_types_path,
+                    self.question_types_path,
                     type_question_count,
                 )
                 type_generation_stem = f"{generation_stem}_{type_suffix}"
@@ -2835,13 +3042,20 @@ class QuestionGenerator:
                 english_master_path = paper_dir / f"{type_english_stem}.xml"
 
                 def output_is_valid(path: Path) -> bool:
-                    return (
+                    valid = (
                         not self.force_overwrite
                         and is_valid_moodle_xml_question_file(
                             path,
                             type_question_count,
                         )
                     )
+                    if valid and chapter_grading is not None:
+                        validate_single_choice_xml(ET.parse(path).getroot(), chapter_grading)
+                    elif valid and grading_policies(paper_spec):
+                        root = ET.parse(path).getroot()
+                        finalized = finalize_generated_grading(root, paper_spec)
+                        valid = ET.tostring(root) == ET.tostring(finalized)
+                    return valid
 
                 primary_is_valid = output_is_valid(primary_path)
                 english_master_is_valid = (
@@ -2907,6 +3121,10 @@ class QuestionGenerator:
                             f"document root was not <quiz>. Failed artifact saved "
                             f"to {failed_path}."
                         )
+                    if chapter_grading is not None:
+                        validate_single_choice_xml(root, chapter_grading)
+                    elif grading_policies(paper_spec):
+                        candidate = ET.tostring(finalize_generated_grading(root, paper_spec), encoding="unicode")
                     return candidate
 
                 def generate_question_type_artifact(
@@ -2978,7 +3196,7 @@ class QuestionGenerator:
                                     ],
                                 }
                             },
-                            self.mcq_types_path,
+                            self.question_types_path,
                             chunk_count,
                         )
                         logger.info(
@@ -3312,6 +3530,15 @@ class QuestionGenerator:
                         image_map,
                     )
                 ]
+            if chapter_grading is not None:
+                validate_single_choice_xml(
+                    ET.fromstring(fix_and_inject_moodle_xml(artifact, image_map)),
+                    chapter_grading,
+                )
+            elif grading_policies(paper_spec):
+                artifact = ET.tostring(finalize_generated_grading(
+                    ET.fromstring(fix_and_inject_moodle_xml(artifact, image_map)), paper_spec
+                ), encoding="unicode")
             if self.num_papers > 1:
                 split_artifacts = self.split_xml_papers(
                     artifact, generation_question_count, self.num_papers
@@ -3535,7 +3762,7 @@ class PaperGenerator:
         sample_pdf: Optional[Path] = None,
         staging_dir: Path = Path("output"),
         exam_duration_minutes: Optional[int] = None,
-        mcq_types_path: Path = resource_path("catalogs/mcq_types.yaml"),
+        question_types_path: Path = resource_path("catalogs/question-types.yaml"),
         watermark_text: str = "",
         header_text: str = "",
         footer_text: str = "",
@@ -3579,7 +3806,7 @@ class PaperGenerator:
         self.reference_profile: Optional[Dict[str, Any]] = None
         self.staging_dir = Path(staging_dir)
         self.exam_duration_minutes = exam_duration_minutes
-        self.mcq_types_path = Path(mcq_types_path)
+        self.question_types_path = Path(question_types_path)
 
     def process_spec(
         self,
@@ -3633,7 +3860,7 @@ class PaperGenerator:
             self.rules_dict["instruction_file"] = None
         question_type_contract = build_question_type_contract(
             spec_data,
-            self.mcq_types_path,
+            self.question_types_path,
             sum(int(subject.get("total_questions", 0)) for subject in subjects),
         )
         difficulty_contract = build_subject_difficulty_contract(spec_data, subjects)
@@ -3721,6 +3948,10 @@ class PaperGenerator:
             output_format=self.output_format,
             pdf_engine=self.pdf_engine,
         )
+        if self.output_format == "xml":
+            if self.rules_dict.get("instruction_file") and not grading_policies(spec_data):
+                raise ValueError("Verified XML generation with an instruction file requires --spec with structured scoring policies.")
+            system_instruction += "\n\n" + generation_grading_contract(spec_data)
 
         lang_instruction, lang_tags = build_language_instructions(
             self.languages, output_format=self.output_format, pdf_engine=self.pdf_engine
@@ -3767,22 +3998,42 @@ class PaperGenerator:
             multimodal_batch,
         )
         raw_output = raw_response_override
-        if raw_output is None:
-            raw_output = self.communicator.generate(
-                system_instruction=system_instruction,
-                contents=multimodal_batch,
-                output_filename=output_artifact_name,
-                prompt_snapshot_path=snapshot_path,
-                purpose=(
-                    f"generate paper questions for {', '.join(str(subject.get('name', 'Subject')) for subject in subjects)} "
-                    f"({generation_stem})"
-                ),
-            )
-            if not isinstance(raw_output, str) or not raw_output.strip():
-                raise ValueError(f"AI returned an empty response for spec: {spec_path}")
-            if raw_response_path is not None:
-                write_text_atomically(raw_response_path, raw_output)
-        elif raw_response_path is not None:
+        attempts = 3 if self.output_format == "xml" and raw_response_override is None else 1
+        for attempt in range(1, attempts + 1):
+            if raw_response_override is None:
+                raw_output = self.communicator.generate(
+                    system_instruction=system_instruction,
+                    contents=multimodal_batch,
+                    output_filename=output_artifact_name,
+                    prompt_snapshot_path=snapshot_path,
+                    purpose=(
+                        f"generate paper questions for {', '.join(str(subject.get('name', 'Subject')) for subject in subjects)} "
+                        f"({generation_stem})"
+                    ),
+                )
+            try:
+                if not isinstance(raw_output, str) or not raw_output.strip():
+                    raise ValueError(f"AI returned an empty response for spec: {spec_path}")
+                if self.output_format == "xml":
+                    if "<quiz>" in raw_output and "</quiz>" not in raw_output:
+                        raise ValueError("Moodle XML has an unclosed <quiz> element.")
+                    root = ET.fromstring(fix_and_inject_moodle_xml(raw_output, {}))
+                    root = finalize_generated_grading(root, spec_data, enforce_counts=True)
+                    raw_output = ET.tostring(root, encoding="unicode")
+                break
+            except (ValueError, ET.ParseError) as exc:
+                failed_path = output_dir / ".failed" / f"{generation_stem}_attempt_{attempt}.xml"
+                if failed_path.parent.is_symlink() or failed_path.is_symlink():
+                    raise ValueError(f"Refusing to save a failed artifact through a symlink: {failed_path}") from exc
+                write_text_atomically(failed_path, str(raw_output))
+                logger.warning("Paper XML validation failed (attempt %d/%d): %s; saved to %s",
+                               attempt, attempts, exc, failed_path)
+                if attempt == attempts:
+                    raise ValueError(f"Paper XML failed validation: {exc}; artifact saved to {failed_path}") from exc
+                multimodal_batch = MultimodalBatch(
+                    text=prompt_text + f"\n\nPrevious response failed XML validation: {exc}. Regenerate the complete paper."
+                )
+        if raw_response_path is not None:
             write_text_atomically(raw_response_path, raw_output)
 
         # 5. Render the generated artifact

@@ -1,4 +1,5 @@
 import json
+import hashlib
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
@@ -100,6 +101,110 @@ class ExtractionCheckpointTests(unittest.TestCase):
             ),
         ):
             return extractor.process_file(pdf_path, output_dir)
+
+    def test_reviewed_grading_and_changed_profile_cannot_reuse_checkpoint(self):
+        class ProfileCommunicator(FakeCommunicator):
+            def generate(self, **kwargs):
+                page = kwargs["contents"].page_range[0]
+                self.calls.append(page)
+                return (
+                    f'<quiz><question type="multichoice"><idnumber>{page}</idnumber>'
+                    f'<name><text>Question {page}</text></name>'
+                    '<questiontext><text>Text</text></questiontext><single>true</single>'
+                    '<answer fraction="100"><text>A</text></answer>'
+                    '<answer fraction="0"><text>B</text></answer></question></quiz>'
+                )
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source = root / "paper.pdf"
+            source.write_bytes(b"test pdf")
+            profile_path = root / "grading.yaml"
+            profile = {
+                "source-sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+                "sections": {"section": {"mode": "single-choice", "correct": 4,
+                                         "incorrect": -1, "unanswered": 0}},
+                "questions": {str(n): {"section": "section", "correct-options": [2]} for n in range(1, 4)},
+            }
+            profile_path.write_text(json.dumps(profile), encoding="utf-8")
+            prompt_path = root / "prompt.md"
+            prompt_path.write_text("first prompt", encoding="utf-8")
+            extractor = QuestionPaperExtractor(
+                communicator=ProfileCommunicator(), page_check_communicator=FakePageChecker(),
+                ocr_engine=FakeOCR(), batch_size=1, rate_limit_delay=0, grading_profile=profile_path,
+                rules_dict={"main_prompt": prompt_path},
+            )
+            result = self.run_file(extractor, source, root / "output")
+            questions = ET.parse(result).getroot().findall("question")
+            self.assertEqual(len(questions), 3)
+            self.assertEqual([a.get("fraction") for a in questions[0].findall("answer")],
+                             ["-25.0000000", "100.0000000"])
+            prompt_path.write_text("changed prompt", encoding="utf-8")
+            changed_prompt = QuestionPaperExtractor(
+                communicator=ProfileCommunicator(), page_check_communicator=FakePageChecker(),
+                ocr_engine=FakeOCR(), batch_size=1, rate_limit_delay=0, grading_profile=profile_path,
+                rules_dict={"main_prompt": prompt_path}, resume=True,
+            )
+            with self.assertRaisesRegex(ValueError, "settings differ"):
+                self.run_file(changed_prompt, source, root / "output")
+            self.assertFalse(changed_prompt.communicator.calls)
+            prompt_path.write_text("first prompt", encoding="utf-8")
+            profile["sections"]["section"]["correct"] = 3
+            profile_path.write_text(json.dumps(profile), encoding="utf-8")
+            changed = QuestionPaperExtractor(
+                communicator=ProfileCommunicator(), page_check_communicator=FakePageChecker(),
+                ocr_engine=FakeOCR(), batch_size=1, rate_limit_delay=0, grading_profile=profile_path,
+                rules_dict={"main_prompt": prompt_path}, resume=True,
+            )
+            with self.assertRaisesRegex(ValueError, "settings differ"):
+                self.run_file(changed, source, root / "output")
+            self.assertFalse(changed.communicator.calls)
+            source.write_bytes(b"different test pdf")
+            with self.assertRaisesRegex(ValueError, "source-sha256 does not match"):
+                self.run_file(changed, source, root / "other-output")
+            self.assertFalse(changed.communicator.calls)
+
+    def test_profiled_force_keeps_old_output_on_extraction_failure(self):
+        class FailingCommunicator(FakeCommunicator):
+            def generate(self, **kwargs):
+                if self.calls:
+                    raise RuntimeError("interrupted")
+                self.calls.append(1)
+                return ('<quiz><question type="multichoice"><idnumber>1</idnumber>'
+                        '<name><text>Question</text></name><questiontext><text>Text</text></questiontext>'
+                        '<answer><text>A</text></answer><answer><text>B</text></answer></question></quiz>')
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source = root / "paper.pdf"
+            source.write_bytes(b"test pdf")
+            output = root / "output"
+            output.mkdir()
+            existing = output / "paper_english.xml"
+            existing.write_text("original", encoding="utf-8")
+            profile_path = root / "grading.yaml"
+            profile_path.write_text(json.dumps({
+                "source-sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+                "sections": {"s": {"mode": "single-choice", "correct": 4, "incorrect": -1, "unanswered": 0}},
+                "questions": {"1": {"section": "s", "correct-options": [1]}},
+            }), encoding="utf-8")
+            extractor = QuestionPaperExtractor(
+                communicator=FailingCommunicator(), page_check_communicator=FakePageChecker(),
+                ocr_engine=FakeOCR(), batch_size=1, rate_limit_delay=0,
+                grading_profile=profile_path, force_overwrite=True,
+            )
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                self.run_file(extractor, source, output)
+            self.assertEqual(existing.read_text(encoding="utf-8"), "original")
+            resumed = QuestionPaperExtractor(
+                communicator=FailingCommunicator(), page_check_communicator=FakePageChecker(),
+                ocr_engine=FakeOCR(), batch_size=1, rate_limit_delay=0,
+                grading_profile=profile_path, resume=True,
+            )
+            resumed.communicator.calls.append(1)
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                self.run_file(resumed, source, output)
+            self.assertEqual(existing.read_text(encoding="utf-8"), "original")
 
     def test_category_is_in_partial_and_resumed_xml(self):
         with tempfile.TemporaryDirectory() as temporary_directory:

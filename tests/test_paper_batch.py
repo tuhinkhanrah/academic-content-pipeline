@@ -106,6 +106,53 @@ class FakePaperGenerator:
 
 
 class PaperBatchTests(unittest.TestCase):
+    def test_full_paper_grading_retries_invalid_policy_and_finalizes_before_cache(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            (root / "syllabus.md").write_text("# Motion", encoding="utf-8")
+            spec = root / "spec.yaml"
+            scoring = {
+                "mode": "conditional-multiple-choice", "correct": 4,
+                "incorrect": -1, "unanswered": 0, "partial": True,
+                "partial-per-correct": 1,
+            }
+            section = {"id": "multi", "subject": "Physics", "question_count": 1,
+                       "question_types": [{"type": "multiple-correct", "count": 1}], "scoring": scoring}
+            spec.write_text(yaml.safe_dump({
+                "subjects": [{"name": "Physics", "total_questions": 1, "syllabus_file": "syllabus.md"}],
+                "sections": [section], "instruction_profile": {"sections": [section]},
+            }), encoding="utf-8")
+            valid = (
+                '<quiz><question type="multichoice"><name><text>Q</text></name>'
+                '<single>false</single><answer fraction="100"><text>A</text></answer>'
+                '<answer fraction="0"><text>B</text></answer><tags><tag><text>'
+                'grading-policy:policy-1</text></tag></tags></question></quiz>'
+            )
+            responses = iter([valid.replace("policy-1", "policy-2"), valid])
+            calls = []
+
+            def generate(**kwargs):
+                calls.append(kwargs)
+                return next(responses)
+
+            cached = root / "raw.xml"
+            output = PaperGenerator(
+                communicator=SimpleNamespace(generate=generate), ocr_engine=object()
+            ).process_spec(spec, root / "output", raw_response_path=cached)
+            self.assertEqual(len(calls), 2)
+            self.assertIn("failed XML validation", calls[1]["contents"].text)
+            question = ET.parse(output).getroot()[0]
+            self.assertEqual(question.get("type"), "bsconditional")
+            self.assertEqual(question.findtext("partialfraction"), "0.2500000")
+            self.assertEqual(question.findtext("defaultgrade"), "4.0000000")
+            self.assertEqual(ET.parse(cached).getroot()[0].get("type"), "bsconditional")
+            with self.assertRaisesRegex(ValueError, "Paper XML failed validation"):
+                PaperGenerator(communicator=SimpleNamespace(), ocr_engine=object()).process_spec(
+                    spec, root / "invalid", raw_response_override="<quiz/>",
+                    raw_response_path=root / "invalid-cache.xml",
+                )
+            self.assertFalse((root / "invalid-cache.xml").exists())
+
     def test_single_paper_renderer_writes_category(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
@@ -1119,7 +1166,7 @@ class PaperBatchTests(unittest.TestCase):
             )
 
     def test_old_checkout_absolute_path_rebases_to_repository_relative_path(self):
-        relative_path = "src/academic_content_pipeline/resources/catalogs/mcq_types.yaml"
+        relative_path = "src/academic_content_pipeline/resources/catalogs/question-types.yaml"
         old_path = f"/home/previous-user/Workspace/academic-content-pipeline/{relative_path}"
 
         self.assertTrue((REPOSITORY_ROOT / Path(relative_path)).is_file())
@@ -1307,12 +1354,12 @@ class PaperBatchTests(unittest.TestCase):
                 "  - subject: Mathematics\n"
                 "    question_count: 2\n"
                 "    question_types:\n"
-                "      - type: standard_mcq\n"
+                "      - type: conceptual-mcq\n"
                 "        count: 2\n"
                 "  - subject: Physics\n"
                 "    question_count: 1\n"
                 "    question_types:\n"
-                "      - type: standard_mcq\n"
+                "      - type: conceptual-mcq\n"
                 "        count: 1\n",
                 encoding="utf-8",
             )
@@ -1395,7 +1442,7 @@ class PaperBatchTests(unittest.TestCase):
                 "    subject: Biology\n"
                 "    question_count: 2\n"
                 "    question_types:\n"
-                "      - type: standard_mcq\n"
+                "      - type: conceptual-mcq\n"
                 "        count: 2\n"
                 "    scoring:\n"
                 "      correct: 4\n"
@@ -1443,7 +1490,7 @@ class PaperBatchTests(unittest.TestCase):
                 "subjects:\n  - name: Biology\n    total_questions: 1\n    syllabus_file: syllabus.md\n"
                 "sections:\n  - id: biology\n    name: Biology\n    subject: Biology\n"
                 "    question_count: 1\n    question_types:\n"
-                "      - type: standard_mcq\n        count: 1\n"
+                "      - type: conceptual-mcq\n        count: 1\n"
                 "    scoring:\n      correct: 4\n      incorrect: -1\n",
                 encoding="utf-8",
             )
@@ -1479,7 +1526,7 @@ class PaperBatchTests(unittest.TestCase):
                 "subjects:\n  - name: Chemistry\n    total_questions: 45\n    syllabus_file: syllabus.md\n"
                 "sections:\n  - id: chemistry\n    name: Chemistry\n    subject: Chemistry\n"
                 "    question_count: 45\n    question_types:\n"
-                "      - type: standard_mcq\n        count: 45\n"
+                "      - type: conceptual-mcq\n        count: 45\n"
                 "    scoring:\n      correct: 4\n      incorrect: -1\n",
                 encoding="utf-8",
             )
@@ -1514,11 +1561,11 @@ class PaperBatchTests(unittest.TestCase):
                 "  - name: Chemistry\n    total_questions: 1\n    syllabus_file: syllabus.md\n"
                 "sections:\n  - id: biology\n    name: Biology\n    subject: Biology\n"
                 "    question_count: 1\n    question_types:\n"
-                "      - type: standard_mcq\n        count: 1\n"
+                "      - type: conceptual-mcq\n        count: 1\n"
                 "    scoring:\n      correct: 4\n      incorrect: -1\n"
                 "  - id: chemistry\n    name: Chemistry\n    subject: Chemistry\n"
                 "    question_count: 1\n    question_types:\n"
-                "      - type: standard_mcq\n        count: 1\n"
+                "      - type: conceptual-mcq\n        count: 1\n"
                 "    scoring:\n      correct: 4\n      incorrect: -1\n",
                 encoding="utf-8",
             )

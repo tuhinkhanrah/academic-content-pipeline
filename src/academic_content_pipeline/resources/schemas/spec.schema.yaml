@@ -2,7 +2,8 @@ $schema: https://json-schema.org/draft/2020-12/schema
 $id: https://example.invalid/academic-content-pipeline/spec.schema.json
 title: Academic Content Generation Specification
 description: Reference schema for generate-questions and generate-paper YAML specifications.
-  MCQ type values refer to names or IDs in ../catalogs/mcq_types.yaml. Tags use the form namespace:value,
+  Question type values refer to names or IDs in ../catalogs/question-types.yaml.
+  Tags use the form namespace:value,
   for example year:2026 or lang:bn.
 type: object
 additionalProperties: false
@@ -65,6 +66,14 @@ properties:
       items:
         $ref: '#/$defs/questionTypeAllocation'
     - $ref: '#/$defs/questionTypeConfig'
+  grading_profiles:
+    type: array
+    minItems: 1
+    description: Distinct grading rules applicable to the chapter bank. XML generation requires an unambiguous supported rule.
+    items:
+      allOf:
+      - $ref: '#/$defs/scoring'
+      - required: [mode, correct, incorrect, unanswered]
   sections:
     type: array
     minItems: 1
@@ -314,6 +323,12 @@ $defs:
     type: object
     additionalProperties: false
     properties:
+      mode:
+        enum:
+        - single-choice
+        - numerical
+        - proportional-multiple-choice
+        - conditional-multiple-choice
       correct:
         type: number
       incorrect:
@@ -322,6 +337,9 @@ $defs:
         type: number
       partial:
         type: boolean
+      partial-per-correct:
+        type: number
+        minimum: 0
       partial_rules:
         type: array
         items:

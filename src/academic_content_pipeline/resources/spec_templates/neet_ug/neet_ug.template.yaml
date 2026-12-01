@@ -1,3 +1,4 @@
+# Type allocations are provisional review estimates, not measured historical frequencies.
 # Subject chapter-bank weights are derived from these question-type counts.
 schema_version: '1.0'
 exam_name: NEET UG
@@ -43,21 +44,24 @@ instruction_profile:
       subject: Physics
       question_count: 45
       question_types:
-        - type: standard_mcq
-          count: 15
-        - type: assertion_reason
+        - type: conceptual-mcq
+          count: 6
+        - type: calculation-mcq
+          count: 9
+        - type: assertion-reason
           count: 4
-        - type: statement_based_2
+        - type: statement-based-2
           count: 3
-        - type: statement_based_3
+        - type: statement-based-3
           count: 1
-        - type: match_list
+        - type: match-list-multichoice
           count: 4
-        - type: diagram_image
+        - type: diagram-image
           count: 16
         - type: sequencing
           count: 2
       scoring:
+        mode: single-choice
         correct: 4
         incorrect: -1
         unanswered: 0
@@ -66,23 +70,26 @@ instruction_profile:
       subject: Chemistry
       question_count: 45
       question_types:
-        - type: standard_mcq
-          count: 23
-        - type: assertion_reason
+        - type: conceptual-mcq
+          count: 14
+        - type: calculation-mcq
+          count: 9
+        - type: assertion-reason
           count: 4
-        - type: statement_based_2
+        - type: statement-based-2
           count: 3
-        - type: statement_based_3
+        - type: statement-based-3
           count: 1
-        - type: statement_based_4
+        - type: statement-based-4
           count: 1
-        - type: match_list
+        - type: match-list-multichoice
           count: 6
-        - type: diagram_image
+        - type: diagram-image
           count: 4
         - type: sequencing
           count: 3
       scoring:
+        mode: single-choice
         correct: 4
         incorrect: -1
         unanswered: 0
@@ -91,25 +98,30 @@ instruction_profile:
       subject: Biology
       question_count: 90
       question_types:
-        - type: standard_mcq
-          count: 36
-        - type: assertion_reason
-          count: 9
-        - type: statement_based_2
-          count: 12
-        - type: statement_based_3
-          count: 11
-        - type: statement_based_4
-          count: 6
-        - type: statement_based_multi
+        - type: conceptual-mcq
+          count: 32
+        - type: calculation-mcq
           count: 4
-        - type: match_list
+        - type: assertion-reason
+          count: 9
+        - type: statement-based-2
+          count: 12
+        - type: statement-based-3
+          count: 11
+        - type: statement-based-4
+          count: 6
+        - type: statement-based-5
+          count: 2
+        - type: statement-based-6
+          count: 2
+        - type: match-list-multichoice
           count: 7
-        - type: diagram_image
+        - type: diagram-image
           count: 3
         - type: sequencing
           count: 2
       scoring:
+        mode: single-choice
         correct: 4
         incorrect: -1
         unanswered: 0
@@ -121,21 +133,24 @@ sections:
     question_number_start: 1
     question_number_end: 45
     question_types:
-      - type: standard_mcq
-        count: 15
-      - type: assertion_reason
+      - type: conceptual-mcq
+        count: 6
+      - type: calculation-mcq
+        count: 9
+      - type: assertion-reason
         count: 4
-      - type: statement_based_2
+      - type: statement-based-2
         count: 3
-      - type: statement_based_3
+      - type: statement-based-3
         count: 1
-      - type: match_list
+      - type: match-list-multichoice
         count: 4
-      - type: diagram_image
+      - type: diagram-image
         count: 16
       - type: sequencing
         count: 2
     scoring:
+      mode: single-choice
       correct: 4
       incorrect: -1
       unanswered: 0
@@ -146,23 +161,26 @@ sections:
     question_number_start: 46
     question_number_end: 90
     question_types:
-      - type: standard_mcq
-        count: 23
-      - type: assertion_reason
+      - type: conceptual-mcq
+        count: 14
+      - type: calculation-mcq
+        count: 9
+      - type: assertion-reason
         count: 4
-      - type: statement_based_2
+      - type: statement-based-2
         count: 3
-      - type: statement_based_3
+      - type: statement-based-3
         count: 1
-      - type: statement_based_4
+      - type: statement-based-4
         count: 1
-      - type: match_list
+      - type: match-list-multichoice
         count: 6
-      - type: diagram_image
+      - type: diagram-image
         count: 4
       - type: sequencing
         count: 3
     scoring:
+      mode: single-choice
       correct: 4
       incorrect: -1
       unanswered: 0
@@ -173,25 +191,30 @@ sections:
     question_number_start: 91
     question_number_end: 180
     question_types:
-      - type: standard_mcq
-        count: 36
-      - type: assertion_reason
-        count: 9
-      - type: statement_based_2
-        count: 12
-      - type: statement_based_3
-        count: 11
-      - type: statement_based_4
-        count: 6
-      - type: statement_based_multi
+      - type: conceptual-mcq
+        count: 32
+      - type: calculation-mcq
         count: 4
-      - type: match_list
+      - type: assertion-reason
+        count: 9
+      - type: statement-based-2
+        count: 12
+      - type: statement-based-3
+        count: 11
+      - type: statement-based-4
+        count: 6
+      - type: statement-based-5
+        count: 2
+      - type: statement-based-6
+        count: 2
+      - type: match-list-multichoice
         count: 7
-      - type: diagram_image
+      - type: diagram-image
         count: 3
       - type: sequencing
         count: 2
     scoring:
+      mode: single-choice
       correct: 4
       incorrect: -1
       unanswered: 0
@@ -211,21 +234,25 @@ subjects:
 question_types:
   mode: exact
   types:
-    - type: standard_mcq
-      count: 74
-    - type: assertion_reason
+    - type: conceptual-mcq
+      count: 52
+    - type: calculation-mcq
+      count: 22
+    - type: assertion-reason
       count: 17
-    - type: statement_based_2
+    - type: statement-based-2
       count: 18
-    - type: statement_based_3
+    - type: statement-based-3
       count: 13
-    - type: statement_based_4
-      count: 7
-    - type: statement_based_multi
-      count: 4
-    - type: match_list
+    - type: match-list-multichoice
       count: 17
-    - type: diagram_image
+    - type: diagram-image
       count: 23
     - type: sequencing
       count: 7
+    - type: statement-based-4
+      count: 7
+    - type: statement-based-5
+      count: 2
+    - type: statement-based-6
+      count: 2

@@ -28,6 +28,16 @@ from google.genai import errors, types
 logger = logging.getLogger("academic_content_pipeline")
 
 
+def _delete_environment(client: Any, environment_id: str) -> None:
+    logger.info("Tearing down agent environment: %s", environment_id)
+    try:
+        client.environments.delete(id=environment_id, api_version="v1alpha")
+    except Exception as exc:
+        logger.exception("Failed to delete agent environment %s.", environment_id)
+        raise RuntimeError(f"Failed to delete agent environment {environment_id}: {exc}") from exc
+    logger.info("Deleted agent environment: %s", environment_id)
+
+
 def _usage_value(value: Any, *names: str) -> Any:
     for name in names:
         result = value.get(name) if isinstance(value, dict) else getattr(value, name, None)
@@ -546,10 +556,9 @@ class AgentSessionBackend(BaseAICommunicator):
                     "visible current input only; agent history, tools and internal instructions excluded",
                 )
                 interaction = self.client.interactions.create(**interaction_params)
-                _log_token_usage(interaction, purpose, attempt)
-
-                self.environment_id = getattr(interaction, "environment_id", self.environment_id)
+                self.environment_id = getattr(interaction, "environment_id", None) or self.environment_id
                 self.last_interaction_id = getattr(interaction, "id", self.last_interaction_id)
+                _log_token_usage(interaction, purpose, attempt)
 
                 if self.verbose:
                     self._log_interaction(interaction)
@@ -600,17 +609,7 @@ class AgentSessionBackend(BaseAICommunicator):
         if self.environment_id:
             environment_id = self.environment_id
             try:
-                logger.info(f"🧹 Tearing down remote agent environment: {environment_id}...")
-                if hasattr(self.client, "environments") and hasattr(self.client.environments, "delete"):
-                    self.client.environments.delete(id=environment_id)
-                elif hasattr(self.client, "agents") and hasattr(self.client.agents, "environments"):
-                    self.client.agents.environments.delete(id=environment_id)
-                else:
-                    raise RuntimeError("The GenAI client does not expose an environment delete operation.")
-            except Exception as e:
-                logger.exception("Failed to tear down remote agent environment %s: %s", environment_id, e)
-            else:
-                logger.info("Deleted remote agent environment: %s", environment_id)
+                _delete_environment(self.client, environment_id)
                 self.environment_id = None
             finally:
                 self.last_interaction_id = None
@@ -966,14 +965,13 @@ if resp.status_code not in [200, 201]:
                         },
                     },
                 )
+                self.last_environment_id = getattr(interaction, "environment_id", None)
                 _log_token_usage(interaction, purpose, attempt)
 
                 if self.verbose:
                     logger.info("\n🔍 Agent Finished Execution. Output:\n" + "=" * 60)
                     logger.info(interaction.output_text)
                     logger.info("=" * 60 + "\n")
-
-                self.last_environment_id = getattr(interaction, "environment_id", None)
 
                 local_dest = Path("output") / "remote_downloads" / output_filename
                 self.download_from_gcs(gcs_upload_path, local_dest)
@@ -988,6 +986,8 @@ if resp.status_code not in [200, 201]:
                     time.sleep(self.retry_delay)
                 else:
                     raise
+            finally:
+                self.close()
 
         raise RuntimeError("Remote sandbox execution failed.")
 
@@ -995,16 +995,5 @@ if resp.status_code not in [200, 201]:
         """Tears down the remote sandbox environment created during execution."""
         if self.last_environment_id:
             environment_id = self.last_environment_id
-            try:
-                logger.info(f"🧹 Tearing down remote sandbox environment: {environment_id}...")
-                if hasattr(self.client, "environments") and hasattr(self.client.environments, "delete"):
-                    self.client.environments.delete(id=environment_id)
-                elif hasattr(self.client, "agents") and hasattr(self.client.agents, "environments"):
-                    self.client.agents.environments.delete(id=environment_id)
-                else:
-                    raise RuntimeError("The GenAI client does not expose an environment delete operation.")
-            except Exception as e:
-                logger.exception("Failed to tear down remote sandbox environment %s: %s", environment_id, e)
-            else:
-                logger.info("Deleted remote sandbox environment: %s", environment_id)
-                self.last_environment_id = None
+            _delete_environment(self.client, environment_id)
+            self.last_environment_id = None

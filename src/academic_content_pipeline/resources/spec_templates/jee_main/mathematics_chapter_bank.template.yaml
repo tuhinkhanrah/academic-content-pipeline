@@ -4,7 +4,24 @@ total_questions: 120
 question_types:
   mode: adaptive
   types:
-  - type: numerical
+  - type: calculation-mcq
+    weight: 0.64
+  - type: conceptual-mcq
+    weight: 0.13
+  - type: numerical-answer
     weight: 0.2
-  - type: standard_mcq
-    weight: 0.8
+  - type: statement-based-4
+    weight: 0.01
+  - type: statement-based-5
+    weight: 0.01
+  - type: statement-based-6
+    weight: 0.01
+grading_profiles:
+- mode: single-choice
+  correct: 4
+  incorrect: -1
+  unanswered: 0
+- mode: numerical
+  correct: 4
+  incorrect: -1
+  unanswered: 0

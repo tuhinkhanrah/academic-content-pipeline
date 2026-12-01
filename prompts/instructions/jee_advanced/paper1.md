@@ -12,6 +12,21 @@ The instructions and grading criteria are identical across all three subjects: *
   * **Zero Marks**: **0** if the question is unanswered.
   * **Negative Marks**: **−1** in all other cases.
 
+### Moodle XML grading contract
+
+Use the structured scoring policy supplied by the pipeline, not the exam name.
+Section 2 remains multi-response even when only one option is correct. Identify
+all correct options; its policy is `conditional-multiple-choice`, full mark 4,
+`partial-per-correct: 1`, incorrect -1, unanswered 0. The pipeline finalizes
+`type="bsconditional"`, `single=false`, `partialfraction=0.25` and
+`wrongfraction=-0.25`; native additive multichoice cannot implement this rule.
+Other sections use native single-choice or numerical grading as specified.
+For generation, retain the supplied `grading-policy:policy-N` tag for each
+question. For extraction, preserve source question IDs and option order; the
+reviewed, paper-specific key and scoring profile are applied separately.
+Use deferred feedback, zero retry penalty, and quiz slot marks equal to the
+question's full mark. Verify the required custom plugin before Moodle import.
+
 ---
 
 ### Section 2: One or More Than One Correct Option

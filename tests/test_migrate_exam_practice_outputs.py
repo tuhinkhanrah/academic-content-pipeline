@@ -18,9 +18,11 @@ class MigrateExamPracticeOutputsTests(unittest.TestCase):
     def test_recategorized_batch_resumes_without_regeneration(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
-            spec = batch_tests.PaperBatchTests().make_inputs(root)
+            spec = batch_tests.PaperBatchTests().make_inputs(
+                root, test_count=2, papers=[("paper1", "paper.yaml"), ("paper2", "paper.yaml")]
+            )
             year_root = root / "neet-ug" / "2027"
-            generator = batch_tests.FakePaperGenerator(["first"])
+            generator = batch_tests.FakePaperGenerator(["first", "second", "third", "fourth"])
             generator.renderer = SimpleNamespace(
                 category_path="$module$/top/Papers/NEET UG/2027/english"
             )
@@ -35,6 +37,21 @@ class MigrateExamPracticeOutputsTests(unittest.TestCase):
                 top_category="Papers",
                 apply=True,
             )
+            expected_categories = [
+                f"$module$/top/Papers/neet-ug/2027/english/test_{test:03d}/paper{paper}"
+                for test in (1, 2) for paper in (1, 2)
+            ]
+            self.assertEqual(
+                [ET.parse(path).getroot()[0].findtext("category/text") for path in original],
+                expected_categories,
+            )
+            self.assertEqual(
+                recategorize_exam_outputs(
+                    year_root, exam_name="neet-ug", previous_exam_name="NEET UG",
+                    year="2027", top_category="Papers", apply=True,
+                ),
+                (4, 1),
+            )
             resumed = batch_tests.FakePaperGenerator([])
             resumed.renderer = SimpleNamespace(
                 category_path="$module$/top/Papers/neet-ug/2027/english"
@@ -46,6 +63,84 @@ class MigrateExamPracticeOutputsTests(unittest.TestCase):
                 original,
             )
             self.assertEqual(resumed.calls, [])
+
+    def test_recategorize_rejects_wrong_paper_category_without_writes(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            spec = batch_tests.PaperBatchTests().make_inputs(root)
+            year_root = root / "neet-ug" / "2027"
+            generator = batch_tests.FakePaperGenerator(["first"])
+            generator.renderer = SimpleNamespace(
+                category_path="$module$/top/Papers/NEET UG/2027/english"
+            )
+            output = PaperBatchRunner(generator).run(spec, year_root, separate_language_dir=True)[0]
+            manifest_path = next(year_root.rglob("*_batch_generation.json"))
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            original = output.read_bytes().replace(b"/test_001/paper", b"/test_002/paper")
+            output.write_bytes(original)
+            manifest["items"][0]["output_sha256"] = hashlib.sha256(original).hexdigest()
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            checkpoint = manifest_path.read_bytes()
+
+            with self.assertRaisesRegex(ValueError, "Output category does not match checkpoint"):
+                recategorize_exam_outputs(
+                    year_root, exam_name="neet-ug", previous_exam_name="NEET UG",
+                    year="2027", top_category="Papers", apply=True,
+                )
+            self.assertEqual(output.read_bytes(), original)
+            self.assertEqual(manifest_path.read_bytes(), checkpoint)
+
+    def test_migrate_preserves_per_paper_categories(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            spec = batch_tests.PaperBatchTests().make_inputs(root)
+            exam_root = root / "neet-ug"
+            generator = batch_tests.FakePaperGenerator(["first"])
+            generator.renderer = SimpleNamespace(category_path="$module$/top/Papers/NEET UG/english")
+            original = PaperBatchRunner(generator).run(spec, exam_root, separate_language_dir=True)
+
+            self.assertEqual(
+                migrate_exam_outputs(
+                    exam_root, exam_name="neet-ug", year="2027", top_category="Papers", apply=True,
+                ),
+                (1, 1),
+            )
+            output = exam_root / "2027" / original[0].relative_to(exam_root)
+            self.assertEqual(
+                ET.parse(output).getroot()[0].findtext("category/text"),
+                "$module$/top/Papers/neet-ug/2027/english/test_001/paper",
+            )
+            resumed = batch_tests.FakePaperGenerator([])
+            resumed.renderer = SimpleNamespace(
+                category_path="$module$/top/Papers/neet-ug/2027/english"
+            )
+            self.assertEqual(
+                PaperBatchRunner(resumed).run(spec, exam_root / "2027", resume=True, separate_language_dir=True),
+                [output],
+            )
+
+    def test_recategorize_rejects_unknown_category_scheme(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            spec = batch_tests.PaperBatchTests().make_inputs(root)
+            year_root = root / "neet-ug" / "2027"
+            generator = batch_tests.FakePaperGenerator(["first"])
+            generator.renderer = SimpleNamespace(
+                category_path="$module$/top/Papers/NEET UG/2027/english"
+            )
+            output = PaperBatchRunner(generator).run(spec, year_root, separate_language_dir=True)[0]
+            manifest_path = next(year_root.rglob("*_batch_generation.json"))
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["configuration"]["category_scheme"] = "future_scheme"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            original = output.read_bytes()
+
+            with self.assertRaisesRegex(ValueError, "Unsupported checkpoint category scheme"):
+                recategorize_exam_outputs(
+                    year_root, exam_name="neet-ug", previous_exam_name="NEET UG",
+                    year="2027", top_category="Papers", apply=True,
+                )
+            self.assertEqual(output.read_bytes(), original)
 
     def test_recategorizes_existing_year_and_updates_hashes(self):
         with tempfile.TemporaryDirectory() as temporary_directory:

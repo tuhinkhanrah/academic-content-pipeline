@@ -296,48 +296,53 @@ def _translate_moodle_xml_in_chunks(
             if cache_payload.get("cache_key") == cache_key:
                 cached_output = cache_payload.get("translated_chunk")
                 if not isinstance(cached_output, str) or not cached_output.strip():
-                    raise ValueError(
-                        f"Cached Moodle XML translation chunk is invalid: {chunk_cache_path}"
-                    )
-                chunk_output = cached_output
-                cache_hit = True
-                logger.info(
-                    "Reusing validated Moodle XML translation chunk %s/%s.",
-                    chunk_index,
-                    chunk_count,
+                    logger.warning("Ignoring empty translation checkpoint %s.", chunk_cache_path)
+                else:
+                    try:
+                        restored_chunk = _restore_embedded_payloads(
+                            source_chunk, cached_output, binary_payloads, svg_payloads
+                        )
+                    except (ET.ParseError, ValueError) as exc:
+                        logger.warning("Ignoring invalid translation checkpoint %s: %s", chunk_cache_path, exc)
+                    else:
+                        chunk_output = cached_output
+                        cache_hit = True
+                        logger.info("Reusing validated Moodle XML translation chunk %s/%s.", chunk_index, chunk_count)
+
+        if not cache_hit:
+            retry_prompt = prompt
+            for attempt in range(1, 4):
+                if chunk_snapshot is not None:
+                    write_prompt_snapshot(chunk_snapshot, system_instruction, retry_prompt)
+                chunk_output = communicator.generate(
+                    system_instruction=system_instruction,
+                    contents=retry_prompt,
+                    output_filename=(
+                        f"{Path(output_filename).stem}_part_{chunk_index:03d}.xml"
+                    ),
+                    prompt_snapshot_path=chunk_snapshot,
+                    purpose=f"translate Moodle XML to {target_language}, chunk {chunk_index}/{chunk_count} ({output_filename})",
                 )
-
-        if chunk_output is None:
-            if chunk_snapshot is not None:
-                write_prompt_snapshot(chunk_snapshot, system_instruction, prompt)
-            chunk_output = communicator.generate(
-                system_instruction=system_instruction,
-                contents=prompt,
-                output_filename=(
-                    f"{Path(output_filename).stem}_part_{chunk_index:03d}.xml"
-                ),
-                prompt_snapshot_path=chunk_snapshot,
-                purpose=f"translate Moodle XML to {target_language}, chunk {chunk_index}/{chunk_count} ({output_filename})",
-            )
-        if not chunk_output or not chunk_output.strip():
-            raise ValueError(
-                f"Translator returned an empty Moodle XML chunk "
-                f"({chunk_index}/{chunk_count})."
-            )
-
-        try:
-            restored_chunk = _restore_embedded_payloads(
-                source_chunk,
-                chunk_output,
-                binary_payloads,
-                svg_payloads,
-            )
-            restored_root = ET.fromstring(restored_chunk)
-        except (ET.ParseError, ValueError) as exc:
-            raise ValueError(
-                f"Moodle XML translation failed validation for chunk "
-                f"{chunk_index}/{chunk_count}: {exc}"
-            ) from exc
+                try:
+                    if not chunk_output or not chunk_output.strip():
+                        raise ValueError("Translator returned an empty Moodle XML chunk.")
+                    restored_chunk = _restore_embedded_payloads(
+                        source_chunk, chunk_output, binary_payloads, svg_payloads
+                    )
+                    break
+                except (ET.ParseError, ValueError) as exc:
+                    logger.warning("Invalid translated XML chunk %d/%d (attempt %d/3): %s",
+                                   chunk_index, chunk_count, attempt, exc)
+                    if attempt == 3:
+                        raise ValueError(
+                            f"Moodle XML translation failed validation for chunk "
+                            f"{chunk_index}/{chunk_count} after 3 attempts: {exc}"
+                        ) from exc
+                    retry_prompt = (
+                        f"{prompt}\n\nThe previous response failed XML validation: {exc}. "
+                        "Return the complete corrected translated XML."
+                    )
+        restored_root = ET.fromstring(restored_chunk)
 
         for translated_child in restored_root:
             translated_root.append(translated_child)

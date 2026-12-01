@@ -1,3 +1,4 @@
+# Type allocations are provisional review estimates, not measured historical frequencies.
 # Structure based on prompts/instructions/jee_main/jee_main.md.
 schema_version: '1.0'
 exam_name: JEE Main
@@ -42,9 +43,12 @@ instruction_profile:
       subject: Mathematics
       question_count: 20
       question_types:
-        - type: standard_mcq
-          count: 20
+        - type: conceptual-mcq
+          count: 4
+        - type: calculation-mcq
+          count: 16
       scoring:
+        mode: single-choice
         correct: 4
         incorrect: -1
         unanswered: 0
@@ -53,9 +57,10 @@ instruction_profile:
       subject: Mathematics
       question_count: 5
       question_types:
-        - type: numerical
+        - type: numerical-answer
           count: 5
       scoring:
+        mode: numerical
         correct: 4
         incorrect: -1
         unanswered: 0
@@ -64,17 +69,20 @@ instruction_profile:
       subject: Physics
       question_count: 20
       question_types:
-        - type: standard_mcq
-          count: 8
-        - type: diagram_image
+        - type: conceptual-mcq
+          count: 3
+        - type: calculation-mcq
+          count: 5
+        - type: diagram-image
           count: 7
-        - type: match_list
+        - type: match-list-multichoice
           count: 2
-        - type: statement_based_2
+        - type: statement-based-2
           count: 2
-        - type: statement_based_3
+        - type: statement-based-3
           count: 1
       scoring:
+        mode: single-choice
         correct: 4
         incorrect: -1
         unanswered: 0
@@ -83,9 +91,10 @@ instruction_profile:
       subject: Physics
       question_count: 5
       question_types:
-        - type: numerical
+        - type: numerical-answer
           count: 5
       scoring:
+        mode: numerical
         correct: 4
         incorrect: -1
         unanswered: 0
@@ -94,17 +103,20 @@ instruction_profile:
       subject: Chemistry
       question_count: 20
       question_types:
-        - type: standard_mcq
-          count: 15
-        - type: diagram_image
+        - type: conceptual-mcq
+          count: 9
+        - type: calculation-mcq
+          count: 6
+        - type: diagram-image
           count: 1
-        - type: match_list
+        - type: match-list-multichoice
           count: 1
-        - type: statement_based_2
+        - type: statement-based-2
           count: 2
-        - type: statement_based_3
+        - type: statement-based-3
           count: 1
       scoring:
+        mode: single-choice
         correct: 4
         incorrect: -1
         unanswered: 0
@@ -113,9 +125,10 @@ instruction_profile:
       subject: Chemistry
       question_count: 5
       question_types:
-        - type: numerical
+        - type: numerical-answer
           count: 5
       scoring:
+        mode: numerical
         correct: 4
         incorrect: -1
         unanswered: 0
@@ -127,9 +140,12 @@ sections:
     question_number_start: 1
     question_number_end: 20
     question_types:
-      - type: standard_mcq
-        count: 20
+      - type: conceptual-mcq
+        count: 4
+      - type: calculation-mcq
+        count: 16
     scoring:
+      mode: single-choice
       correct: 4
       incorrect: -1
       unanswered: 0
@@ -140,9 +156,10 @@ sections:
     question_number_start: 21
     question_number_end: 25
     question_types:
-      - type: numerical
+      - type: numerical-answer
         count: 5
     scoring:
+      mode: numerical
       correct: 4
       incorrect: -1
       unanswered: 0
@@ -153,17 +170,20 @@ sections:
     question_number_start: 26
     question_number_end: 45
     question_types:
-      - type: standard_mcq
-        count: 8
-      - type: diagram_image
+      - type: conceptual-mcq
+        count: 3
+      - type: calculation-mcq
+        count: 5
+      - type: diagram-image
         count: 7
-      - type: match_list
+      - type: match-list-multichoice
         count: 2
-      - type: statement_based_2
+      - type: statement-based-2
         count: 2
-      - type: statement_based_3
+      - type: statement-based-3
         count: 1
     scoring:
+      mode: single-choice
       correct: 4
       incorrect: -1
       unanswered: 0
@@ -174,9 +194,10 @@ sections:
     question_number_start: 46
     question_number_end: 50
     question_types:
-      - type: numerical
+      - type: numerical-answer
         count: 5
     scoring:
+      mode: numerical
       correct: 4
       incorrect: -1
       unanswered: 0
@@ -187,17 +208,20 @@ sections:
     question_number_start: 51
     question_number_end: 70
     question_types:
-      - type: standard_mcq
-        count: 15
-      - type: diagram_image
+      - type: conceptual-mcq
+        count: 9
+      - type: calculation-mcq
+        count: 6
+      - type: diagram-image
         count: 1
-      - type: match_list
+      - type: match-list-multichoice
         count: 1
-      - type: statement_based_2
+      - type: statement-based-2
         count: 2
-      - type: statement_based_3
+      - type: statement-based-3
         count: 1
     scoring:
+      mode: single-choice
       correct: 4
       incorrect: -1
       unanswered: 0
@@ -208,9 +232,10 @@ sections:
     question_number_start: 71
     question_number_end: 75
     question_types:
-      - type: numerical
+      - type: numerical-answer
         count: 5
     scoring:
+      mode: numerical
       correct: 4
       incorrect: -1
       unanswered: 0
@@ -230,15 +255,17 @@ subjects:
 question_types:
   mode: exact
   types:
-    - type: standard_mcq
-      count: 43
-    - type: diagram_image
-      count: 8
-    - type: match_list
-      count: 3
-    - type: statement_based_2
-      count: 4
-    - type: statement_based_3
-      count: 2
-    - type: numerical
+    - type: conceptual-mcq
+      count: 16
+    - type: calculation-mcq
+      count: 27
+    - type: numerical-answer
       count: 15
+    - type: diagram-image
+      count: 8
+    - type: match-list-multichoice
+      count: 3
+    - type: statement-based-2
+      count: 4
+    - type: statement-based-3
+      count: 2

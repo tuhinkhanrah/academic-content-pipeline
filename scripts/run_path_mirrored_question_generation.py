@@ -318,10 +318,12 @@ def load_separate_question_type_suffixes(spec_path: Path | None) -> List[str]:
         / "academic_content_pipeline"
         / "resources"
         / "catalogs"
-        / "mcq_types.yaml"
+        / "question-types.yaml"
     )
     catalog_data = yaml.safe_load(catalog_path.read_text(encoding="utf-8")) or {}
-    entries = catalog_data.get("mcq_types", [])
+    entries = catalog_data.get("question-types")
+    if not isinstance(entries, list) or not entries:
+        raise ValueError(f"Question-type catalog must contain a nonempty question-types list: {catalog_path}")
     by_key = {entry["id"]: entry["name"] for entry in entries}
     by_key.update({entry["name"]: entry["name"] for entry in entries})
 
@@ -341,7 +343,7 @@ def load_separate_question_type_suffixes(spec_path: Path | None) -> List[str]:
         if not isinstance(type_key, str):
             raise ValueError("Question type names and IDs must be strings.")
         if type_key not in by_key:
-            raise ValueError(f"Unknown MCQ type in spec: {type_key}")
+            raise ValueError(f"Unknown question type in spec: {type_key}")
         suffix = normalize_name_token(by_key[type_key])
         if suffix in seen:
             raise ValueError(f"Question type is allocated more than once: {type_key}")

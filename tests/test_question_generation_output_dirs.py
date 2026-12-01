@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from run_path_mirrored_question_generation import (
     build_output_dir,
     build_output_prefix,
+    load_separate_question_type_suffixes,
     main as question_batch_main,
 )
 from run_path_mirrored_tutorial import main as tutorial_batch_main
@@ -26,11 +27,210 @@ from academic_content_pipeline.content_processors import (
 )
 from academic_content_pipeline.mistral_ocr import MistralOCREngine, OCRResult
 from academic_content_pipeline.moodle_categories import build_category_path
+from academic_content_pipeline.artifact_translator import translate_assessment_artifact
 import academic_content_pipeline.unified_pipeline as unified_pipeline
 from academic_content_pipeline.unified_pipeline import main as pipeline_main
 
 
 class QuestionGenerationOutputDirTests(unittest.TestCase):
+    def test_separate_generated_types_finalize_custom_grading_and_reuse_valid_outputs(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source = root / "chapter.md"
+            source.write_text("# Motion", encoding="utf-8")
+            spec = root / "spec.yaml"
+            spec.write_text(
+                "total_questions: 2\nquestion_types:\n  mode: exact\n  types:\n"
+                "  - type: multiple-correct\n    count: 1\n"
+                "  - type: numerical-answer\n    count: 1\n"
+                "grading_profiles:\n"
+                "- mode: conditional-multiple-choice\n  correct: 4\n  incorrect: -1\n"
+                "  unanswered: 0\n  partial: true\n  partial-per-correct: 1\n"
+                "- mode: numerical\n  correct: 4\n  incorrect: -1\n  unanswered: 0\n",
+                encoding="utf-8",
+            )
+            calls = []
+
+            def generate(**kwargs):
+                calls.append(kwargs)
+                self.assertIn("grading-policy:policy-2", kwargs["system_instruction"])
+                if len(calls) == 1:
+                    return "<quiz>"
+                if "multiple_correct" in kwargs["output_filename"]:
+                    return (
+                        '<quiz><question type="multichoice"><name><text>Multi</text></name>'
+                        '<single>false</single><answer fraction="100"><text>A</text></answer>'
+                        '<answer fraction="0"><text>B</text></answer></question></quiz>'
+                    )
+                return (
+                    '<quiz><question type="numerical"><name><text>Numeric</text></name>'
+                    '<answer fraction="100"><text>2</text><tolerance>0</tolerance>'
+                    '</answer></question></quiz>'
+                )
+
+            generator = QuestionGenerator(
+                communicator=SimpleNamespace(generate=generate),
+                ocr_engine=object(), spec_path=spec,
+                separate_by_question_type=True, source_root=root,
+            )
+            paths = generator.process_file(source, root / "output")
+            self.assertEqual(len(calls), 3)
+            types = {q.get("type") for path in paths if path.suffix == ".xml"
+                     for q in ET.parse(path).getroot() if q.get("type") != "category"}
+            self.assertEqual(types, {"bsconditional", "bsnegativenum"})
+            generator.process_file(source, root / "output")
+            self.assertEqual(len(calls), 3)
+
+    def test_translation_retries_xml_and_structure_errors_before_caching(self):
+        source = (
+            '<quiz><question type="multichoice"><name><text>One</text></name>'
+            '<questiontext><text>Original</text></questiontext>'
+            '<answer fraction="100"><text>A</text></answer></question></quiz>'
+        )
+        responses = iter([
+            "<quiz><question>",
+            source.replace('fraction="100"', 'fraction="0"'),
+            source.replace("Original", "Original translated"),
+        ])
+        calls = []
+
+        def generate(**kwargs):
+            calls.append(kwargs)
+            return next(responses)
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            snapshot = Path(temporary_directory) / "translation.md"
+            translated = translate_assessment_artifact(
+                SimpleNamespace(generate=generate), source, "bengali", "xml",
+                output_filename="translated.xml", prompt_snapshot_path=snapshot,
+            )
+            self.assertEqual(len(calls), 3)
+            self.assertIn("failed XML validation", calls[1]["contents"])
+            self.assertIn('fraction="100"', translated)
+            translated_again = translate_assessment_artifact(
+                SimpleNamespace(generate=lambda **kwargs: self.fail("unexpected generation")),
+                source, "bengali", "xml", output_filename="translated.xml",
+                prompt_snapshot_path=snapshot,
+            )
+            self.assertEqual(translated, translated_again)
+            cache_path = snapshot.parent / "translation_chunks" / "translated.xml.part_001.json"
+            cache = json.loads(cache_path.read_text(encoding="utf-8"))
+            cache["translated_chunk"] = "<quiz>"
+            cache_path.write_text(json.dumps(cache), encoding="utf-8")
+            recovered = translate_assessment_artifact(
+                SimpleNamespace(generate=lambda **kwargs: source.replace("Original", "Original translated")),
+                source, "bengali", "xml", output_filename="translated.xml",
+                prompt_snapshot_path=snapshot,
+            )
+            self.assertEqual(translated, recovered)
+
+    def test_invalid_xml_and_grading_are_retried_before_output(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source = root / "chapter.md"
+            source.write_text("# Chapter", encoding="utf-8")
+            spec = root / "spec.yaml"
+            spec.write_text(
+                "total_questions: 1\n"
+                "grading_profiles:\n- mode: single-choice\n"
+                "  correct: 4\n  incorrect: -1\n  unanswered: 0\n"
+                "question_types:\n  mode: exact\n  types:\n"
+                "  - type: conceptual-mcq\n    count: 1\n",
+                encoding="utf-8",
+            )
+            valid = (
+                '<quiz><question type="multichoice"><name><text>One</text></name>'
+                '<defaultgrade>4</defaultgrade><penalty>0</penalty><single>true</single>'
+                '<answer fraction="100"/><answer fraction="-25"/></question></quiz>'
+            )
+            responses = iter([
+                '<quiz><question type="multichoice">Broken & text</question></quiz>',
+                valid.replace('fraction="-25"', 'fraction="0"'),
+                valid,
+            ])
+            calls = []
+
+            def generate(**kwargs):
+                calls.append(kwargs)
+                return next(responses)
+
+            paths = QuestionGenerator(
+                communicator=SimpleNamespace(generate=generate),
+                ocr_engine=object(),
+                spec_path=spec,
+                separate_by_question_type=True,
+                source_root=root,
+            ).process_file(source, root / "output")
+            self.assertEqual(len(calls), 3)
+            self.assertIn("failed XML validation", calls[1]["contents"].text)
+            self.assertIn("configured single-choice grading", calls[2]["contents"].text)
+            self.assertEqual(len(list((root / "output" / ".failed").glob("*.xml"))), 2)
+            self.assertTrue(any(path.suffix == ".xml" for path in paths))
+
+    def test_non_separate_generation_retries_invalid_structure(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source = root / "chapter.md"
+            source.write_text("# Chapter", encoding="utf-8")
+            responses = iter([
+                '<quiz><question type="multichoice"/>',
+                '<quiz><question type="multichoice"/></quiz>',
+            ])
+            calls = []
+            def generate(**kwargs):
+                calls.append(kwargs)
+                return next(responses)
+            result = QuestionGenerator(
+                communicator=SimpleNamespace(generate=generate),
+                ocr_engine=object(),
+                source_root=root,
+            ).process_file(source, root / "output")
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(result.suffix, ".xml")
+
+    def test_separate_generation_retries_wrong_question_count(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source = root / "chapter.md"
+            source.write_text("# Chapter", encoding="utf-8")
+            spec = root / "spec.yaml"
+            spec.write_text(
+                "total_questions: 2\nquestion_types:\n  mode: exact\n  types:\n"
+                "  - type: conceptual-mcq\n    count: 2\n", encoding="utf-8",
+            )
+            question = '<question type="multichoice"><name><text>One</text></name></question>'
+            responses = iter([f"<quiz>{question}</quiz>", f"<quiz>{question}{question}</quiz>"])
+            calls = []
+
+            def generate(**kwargs):
+                calls.append(kwargs)
+                return next(responses)
+
+            paths = QuestionGenerator(
+                communicator=SimpleNamespace(generate=generate),
+                ocr_engine=object(), spec_path=spec, separate_by_question_type=True,
+                source_root=root,
+            ).process_file(source, root / "output")
+            self.assertEqual(len(calls), 2)
+            self.assertIn("expected exactly 2", calls[1]["contents"].text)
+            quiz = ET.parse(next(path for path in paths if path.suffix == ".xml")).getroot()
+            self.assertEqual(sum(question.get("type") != "category" for question in quiz), 2)
+
+    def test_separate_suffixes_resolve_current_catalog_names_and_ids(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            spec = Path(temporary_directory) / "spec.yaml"
+            spec.write_text(
+                "question_types:\n  mode: exact\n  types:\n"
+                "  - type: mcq-calculation-001\n    count: 1\n"
+                "  - type: numerical-answer\n    count: 1\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(["calculation_mcq", "numerical_answer"],
+                             load_separate_question_type_suffixes(spec))
+            spec.write_text(spec.read_text().replace("numerical-answer", "MCQ_NUM_001"), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Unknown question type"):
+                load_separate_question_type_suffixes(spec)
+
     def test_mirrored_generation_can_select_one_source_file(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
@@ -84,7 +284,7 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
             spec = root / "spec.yaml"
             spec.write_text(
                 "total_questions: 1\nquestion_types:\n  mode: exact\n"
-                "  types:\n  - type: standard_mcq\n    count: 1\n",
+                "  types:\n  - type: conceptual-mcq\n    count: 1\n",
                 encoding="utf-8",
             )
             options = dict(
@@ -124,10 +324,12 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
             old_spec = (
                 "exam_name: NEET UG\n"
                 "total_questions: 1\n"
+                "grading_profiles:\n  - mode: single-choice\n"
+                "    correct: 4\n    incorrect: -1\n    unanswered: 0\n"
                 "question_types:\n"
                 "  mode: adaptive\n"
                 "  types:\n"
-                "  - type: standard_mcq\n"
+                "  - type: conceptual-mcq\n"
                 "    weight: 1.0\n"
             )
             new_spec = root / "new-spec.yaml"
@@ -145,8 +347,8 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
                     "grading_contract_version": "moodle-grading-v6",
                     "target_questions": 1,
                     "allocated_questions": 1,
-                    "question_types": [{"type": "standard_mcq", "count": 1}],
-                    "files": ["chapter_neet_ug_english_standard_mcq.xml"],
+                    "question_types": [{"type": "conceptual-mcq", "count": 1}],
+                    "files": ["chapter_neet_ug_english_conceptual_mcq.xml"],
                     "completed_files": [],
                     "output_integrity": {},
                     "languages": ["english"],
@@ -161,7 +363,9 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
             communicator = SimpleNamespace(
                 generate=lambda **kwargs: (
                     calls.append(kwargs)
-                    or '<quiz><question type="multichoice"><name><text>One</text></name></question></quiz>'
+                    or '<quiz><question type="multichoice"><name><text>One</text></name>'
+                       '<defaultgrade>4</defaultgrade><penalty>0</penalty><single>true</single>'
+                       '<answer fraction="100"/><answer fraction="-25"/></question></quiz>'
                 )
             )
             generator = QuestionGenerator(
@@ -181,7 +385,7 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
             self.assertEqual(saved_manifest["target_questions"], 1)
             self.assertEqual(len(calls), 1)
             self.assertTrue(
-                (output_dir / "chapter_neet_ug_english_standard_mcq.xml").is_file()
+                (output_dir / "chapter_neet_ug_english_conceptual_mcq.xml").is_file()
             )
 
     def test_adaptive_generation_embeds_spec_in_checkpoint(self):
@@ -193,15 +397,19 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
             spec_content = (
                 "exam_name: NEET UG\n"
                 "total_questions: 1\n"
+                "grading_profiles:\n  - mode: single-choice\n"
+                "    correct: 4\n    incorrect: -1\n    unanswered: 0\n"
                 "question_types:\n"
                 "  mode: adaptive\n"
                 "  types:\n"
-                "  - type: standard_mcq\n"
+                "  - type: conceptual-mcq\n"
                 "    weight: 1.0\n"
             )
             spec.write_text(spec_content, encoding="utf-8")
             xml = (
                 '<quiz><question type="multichoice"><name><text>One</text></name>'
+                '<defaultgrade>4</defaultgrade><penalty>0</penalty><single>true</single>'
+                '<answer fraction="100"/><answer fraction="-25"/>'
                 "</question></quiz>"
             )
             calls = []
@@ -209,7 +417,7 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
             def generate(**kwargs):
                 calls.append(kwargs)
                 if "plan question types" in kwargs["purpose"]:
-                    return '{"allocations":[{"type":"standard_mcq","count":1}]}'
+                    return '{"allocations":[{"type":"conceptual-mcq","count":1}]}'
                 return xml
 
             generator = QuestionGenerator(
@@ -233,6 +441,92 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
             )
             self.assertEqual(len(calls), 2)
 
+    def test_adaptive_generation_rejects_wrong_declared_grading(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source = root / "chapter.md"
+            source.write_text("# Chapter", encoding="utf-8")
+            spec = root / "spec.yaml"
+            spec.write_text(
+                "exam_name: Example Exam\n"
+                "total_questions: 1\n"
+                "grading_profiles:\n  - mode: single-choice\n"
+                "    correct: 2\n    incorrect: -1\n    unanswered: 0\n"
+                "question_types:\n  mode: adaptive\n  types:\n"
+                "  - type: conceptual-mcq\n    weight: 1.0\n",
+                encoding="utf-8",
+            )
+            xml = (
+                '<quiz><question type="multichoice"><name><text>One</text></name>'
+                '<defaultgrade>2</defaultgrade><penalty>0</penalty><single>true</single>'
+                '<answer fraction="100"><text>A</text></answer>'
+                '<answer fraction="-50"><text>B</text></answer></question></quiz>'
+            )
+            for wrong in (True, False):
+                artifact = xml.replace('fraction="-50"', 'fraction="0"') if wrong else xml
+                calls = []
+                def generate(**kwargs):
+                    calls.append(kwargs)
+                    if "plan question types" in kwargs["purpose"]:
+                        return '{"allocations":[{"type":"conceptual-mcq","count":1}]}'
+                    return artifact
+
+                generator = QuestionGenerator(
+                    communicator=SimpleNamespace(generate=generate),
+                    ocr_engine=object(),
+                    languages=["english"],
+                    spec_path=spec,
+                    separate_by_question_type=True,
+                    source_root=root,
+                )
+                output = root / ("wrong" if wrong else "correct")
+                if wrong:
+                    with self.assertRaisesRegex(ValueError, "configured single-choice grading"):
+                        generator.process_file(source, output)
+                    self.assertFalse(list(output.glob("*.xml")))
+                else:
+                    result = generator.process_file(source, output)
+                    self.assertTrue(any(path.suffix == ".xml" for path in result))
+                    self.assertTrue(any("-50.00000" in call["system_instruction"] for call in calls))
+
+    def test_grading_instructions_do_not_leak_between_chapters(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source = root / "chapter.md"
+            source.write_text("# Chapter", encoding="utf-8")
+            spec = root / "spec.yaml"
+            requests = []
+            def generate(**kwargs):
+                requests.append(kwargs)
+                grade = 2 if len(requests) == 1 else 4
+                wrong = -50 if grade == 2 else -25
+                return (
+                    '<quiz><question type="multichoice"><name><text>One</text></name>'
+                    f'<defaultgrade>{grade}</defaultgrade><penalty>0</penalty><single>true</single>'
+                    '<answer fraction="100"><text>A</text></answer>'
+                    f'<answer fraction="{wrong}"><text>B</text></answer></question></quiz>'
+                )
+            generator = QuestionGenerator(
+                communicator=SimpleNamespace(generate=generate),
+                ocr_engine=object(),
+                languages=["english"],
+                spec_path=spec,
+                source_root=root,
+            )
+            for grade in (2, 4):
+                spec.write_text(
+                    "total_questions: 1\n"
+                    "grading_profiles:\n  - mode: single-choice\n"
+                    f"    correct: {grade}\n    incorrect: -1\n    unanswered: 0\n"
+                    "question_types:\n  mode: exact\n  types:\n"
+                    "  - type: conceptual-mcq\n    count: 1\n",
+                    encoding="utf-8",
+                )
+                generator.process_file(source, root / f"output-{grade}")
+            self.assertIn("-50.00000", requests[0]["system_instruction"])
+            self.assertIn("-25.00000", requests[1]["system_instruction"])
+            self.assertNotIn("-50.00000", requests[1]["system_instruction"])
+
     def test_large_question_type_chunks_resume_and_preserve_invalid_xml(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
@@ -245,7 +539,7 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
                 "question_types:\n"
                 "  mode: exact\n"
                 "  types:\n"
-                "  - type: standard_mcq\n"
+                "  - type: conceptual-mcq\n"
                 "    count: 61\n",
                 encoding="utf-8",
             )
@@ -288,7 +582,7 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
                     **options,
                 ).process_file(source, output_dir)
 
-            self.assertEqual(len(first_attempt_calls), 2)
+            self.assertEqual(len(first_attempt_calls), 4)
             self.assertIn(
                 "Exact total question count (required): 40",
                 first_attempt_calls[0]["contents"].text,
@@ -316,7 +610,7 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
                 communicator=SimpleNamespace(generate=finish_second_chunk),
                 **options,
             ).process_file(source, output_dir)
-            final_xml = next(path for path in paths if path.name.endswith("standard_mcq.xml"))
+            final_xml = next(path for path in paths if path.name.endswith("conceptual_mcq.xml"))
             questions = [
                 node for node in ET.parse(final_xml).getroot()
                 if node.tag == "question" and node.get("type") != "category"
@@ -338,7 +632,7 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
                 "question_types:\n"
                 "  mode: exact\n"
                 "  types:\n"
-                "  - type: standard_mcq\n"
+                "  - type: conceptual-mcq\n"
                 "    count: 41\n",
                 encoding="utf-8",
             )
@@ -580,7 +874,7 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
                 "question_types:\n"
                 "  mode: adaptive\n"
                 "  types:\n"
-                "  - type: standard_mcq\n"
+                "  - type: conceptual-mcq\n"
                 "    weight: 1.0\n"
             )
             new_spec = root / "new-spec.yaml"
@@ -596,8 +890,8 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
                     "status": "in_progress",
                     "target_questions": 1,
                     "allocated_questions": 1,
-                    "question_types": [{"type": "standard_mcq", "count": 1}],
-                    "files": ["lebo101_neet_ug_english_standard_mcq.xml"],
+                    "question_types": [{"type": "conceptual-mcq", "count": 1}],
+                    "files": ["lebo101_neet_ug_english_conceptual_mcq.xml"],
                     "completed_files": [],
                     "output_integrity": {},
                     "languages": ["english"],
@@ -713,7 +1007,7 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
 
             def generate(self, **kwargs):
                 self.requests.append(kwargs)
-                return "<quiz />"
+                return '<quiz><question type="multichoice"/></quiz>'
 
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)

@@ -31,6 +31,13 @@ verified. If an eligible question cannot be represented faithfully or answered
 with the available source, report an error rather than emitting an unsupported
 question or silently dropping it.
 
+These native types do not implement all-or-nothing grading for multi-response
+or matching. Native extraction does not establish an Exemplar marking policy:
+do not treat its grading as verified, and review it before quiz use. The
+separately installed bsexactmulti and bsexactmatch Moodle types implement only
+the explicit +4/-1 all-or-nothing rule; do not assume that rule from the source
+or emit those types without a separately verified conversion workflow.
+
 For Moodle XML, use type="multichoice" or type="matching" as specified above. For
 native matching, include at least two items and three choices; every item and
 unmatched choice must have a nonempty answer. For multichoice questions, for

@@ -211,7 +211,7 @@ def add_common_options(parser: argparse.ArgumentParser) -> None:
         default="prompts/core/reasoning_rules.md",
         help="Shared step-by-step reasoning and solution rules.",
     )
-    parser.add_argument("--mcq-types", type=Path, default=resource_path("catalogs/mcq_types.yaml"), help="MCQ type registry YAML file.")
+    parser.add_argument("--question-types", type=Path, default=resource_path("catalogs/question-types.yaml"), help="Question-type catalog YAML file.")
 
     # Communicator specific tuning
     parser.add_argument("--model-name", default="gemini-flash-latest", help="Gemini model name.")
@@ -265,6 +265,10 @@ def add_task_subparsers(subparser_dest: Any) -> None:
         help="Gemini model for instruction-page classification (defaults to --model-name).",
     )
     p_ext.add_argument("--verify-online", action="store_true", help="Verify answers online.")
+    p_ext.add_argument(
+        "--grading-profile", type=Path, default=None,
+        help="Reviewed per-paper section scoring and answer key for Moodle XML grading.",
+    )
 
     # 2. generate-questions
     p_chap = subparser_dest.add_parser("generate-questions", help="Synthesize practice questions from chapter PDF/Markdown/YAML.")
@@ -1014,6 +1018,7 @@ def main():
                 replace_pages=getattr(args, "replace_pages", None),
                 top_category=args.top_category if args.output_format == "xml" else None,
                 source_root=args.source_root if args.output_format == "xml" else None,
+                grading_profile=getattr(args, "grading_profile", None),
             )
             if args.input_file:
                 extractor.process_file(args.input_file, args.output_dir)
@@ -1044,7 +1049,7 @@ def main():
                     "adaptive_spec_manifest",
                     None,
                 ),
-                mcq_types_path=args.mcq_types,
+                question_types_path=args.question_types,
                 watermark_text=getattr(args, "watermark_text", ""),
                 header_text=getattr(args, "header_text", ""),
                 footer_text=getattr(args, "footer_text", ""),
@@ -1138,7 +1143,7 @@ def main():
                 reference_papers=reference_papers,
                 reference_analysis_mode=args.reference_analysis_mode,
                 exam_duration_minutes=getattr(args, "exam_duration_minutes", None),
-                mcq_types_path=args.mcq_types,
+                question_types_path=args.question_types,
                 watermark_text=getattr(args, "watermark_text", ""),
                 header_text=getattr(args, "header_text", ""),
                 footer_text=getattr(args, "footer_text", ""),

@@ -223,7 +223,10 @@ class InteractionLoggingTests(unittest.TestCase):
             usage={"total_input_tokens": 10, "total_output_tokens": 5, "total_tokens": 17},
         )
         backend = RemoteSandboxBackend(
-            client=SimpleNamespace(interactions=SimpleNamespace(create=lambda **kwargs: interaction)),
+            client=SimpleNamespace(
+                interactions=SimpleNamespace(create=lambda **kwargs: interaction),
+                environments=SimpleNamespace(delete=lambda **kwargs: None),
+            ),
             bucket_name="bucket", attempt_limit=1,
         )
         with patch.object(backend, "get_gcloud_access_token", return_value="token"), \
@@ -233,6 +236,48 @@ class InteractionLoggingTests(unittest.TestCase):
         messages = "\n".join(logs.output)
         self.assertIn("remote agent model is not specified", messages)
         self.assertIn("input=10, output=5, total=17", messages)
+
+    def test_agent_close_uses_v1alpha_and_reports_cleanup_failure(self):
+        requests = []
+        client = genai.Client(
+            api_key="test",
+            http_options=types.HttpOptions(
+                api_version="v1beta",
+                client_args={"transport": httpx.MockTransport(
+                    lambda request: requests.append(request) or httpx.Response(200, json={})
+                )},
+            ),
+        )
+        backend = AgentSessionBackend(client=client, environment_id="env-1")
+        backend.close()
+        self.assertEqual(requests[0].method, "DELETE")
+        self.assertEqual(requests[0].url.path, "/v1alpha/environments/env-1")
+        self.assertIsNone(backend.environment_id)
+        backend.environment_id = "env-2"
+        with patch.object(client.environments, "delete", side_effect=RuntimeError("unavailable")):
+            with self.assertRaisesRegex(RuntimeError, "env-2"):
+                backend.close()
+        self.assertEqual(backend.environment_id, "env-2")
+
+    def test_remote_deletes_every_created_environment_on_retry(self):
+        deleted = []
+        interactions = iter([
+            SimpleNamespace(output_text="one", environment_id="env-1"),
+            SimpleNamespace(output_text="two", environment_id="env-2"),
+        ])
+        client = SimpleNamespace(
+            interactions=SimpleNamespace(create=lambda **kwargs: next(interactions)),
+            environments=SimpleNamespace(delete=lambda **kwargs: deleted.append(kwargs)),
+        )
+        backend = RemoteSandboxBackend(client=client, bucket_name="bucket", attempt_limit=2, retry_delay=0)
+        with patch.object(backend, "get_gcloud_access_token", return_value="token"), \
+             patch.object(backend, "download_from_gcs", side_effect=[RuntimeError("download failed"), None]):
+            self.assertEqual(backend.generate("rules", "request", output_filename="not-present-unit-test.xml"), "two")
+        self.assertEqual(deleted, [
+            {"id": "env-1", "api_version": "v1alpha"},
+            {"id": "env-2", "api_version": "v1alpha"},
+        ])
+        self.assertIsNone(backend.last_environment_id)
 
     def test_agent_logs_purpose_for_each_attempt_without_sending_metadata(self):
         requests = []

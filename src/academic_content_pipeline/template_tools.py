@@ -9,13 +9,15 @@ from typing import Any
 
 import yaml
 
+from .grading_rules import grading_rule
+
 DEFAULT_TEMPLATE_DIR = (
     Path(__file__).resolve().parent / "resources" / "spec_templates"
 )
 DEFAULT_MANIFEST_PATH = DEFAULT_TEMPLATE_DIR / "exam_template_manifest.yaml"
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 QUESTION_TYPE_CATALOG = (
-    Path(__file__).resolve().parent / "resources" / "catalogs" / "mcq_types.yaml"
+    Path(__file__).resolve().parent / "resources" / "catalogs" / "question-types.yaml"
 )
 VALID_UNIQUENESS_SCOPES = {"all_papers", "paper_type", "test_set", "none"}
 
@@ -67,6 +69,8 @@ def _load_definitions(
             raise TemplateValidationError(f"Invalid exam identifier: {exam_id!r}")
         if not str(exam.get("name", "")).strip():
             raise TemplateValidationError(f"Exam '{exam_id}' requires a display name.")
+        if "chapter_practice" in exam and not isinstance(exam["chapter_practice"], dict):
+            raise TemplateValidationError(f"Exam '{exam_id}' chapter_practice must be a mapping.")
         test_count = exam.get("test_count")
         if isinstance(test_count, bool) or not isinstance(test_count, int) or test_count < 1:
             raise TemplateValidationError(
@@ -125,7 +129,7 @@ def _load_definitions(
     catalog = _read_yaml(QUESTION_TYPE_CATALOG)
     type_names = {
         entry["name"]
-        for entry in catalog.get("mcq_types", [])
+        for entry in catalog.get("question-types", [])
         if isinstance(entry, dict) and isinstance(entry.get("name"), str)
     }
     return manifest, paper_specs, {"type_names": type_names}
@@ -241,6 +245,12 @@ def _section_type_counts(
             raise TemplateValidationError(
                 f"{exam_id}/{paper_id}/{section_name} needs numeric scoring.correct."
             )
+        try:
+            grading_rule(scoring, {allocation["type"] for allocation in allocations})
+        except ValueError as exc:
+            raise TemplateValidationError(
+                f"{exam_id}/{paper_id}/{section_name} has invalid grading: {exc}"
+            ) from exc
         for subject_name in targets:
             per_subject_questions[subject_name] += count
             per_subject_marks[subject_name] += count * float(scoring["correct"])
@@ -300,6 +310,40 @@ def _normalized_weights(counts: dict[str, int]) -> list[dict[str, Any]]:
     return weights
 
 
+def _chapter_practice_weights(
+    counts: dict[str, int],
+    practice: dict[str, Any] | None,
+    subject_name: str,
+    type_names: set[str],
+) -> list[dict[str, Any]]:
+    weights = _normalized_weights(counts)
+    if practice is None:
+        return weights
+    additions = practice.get("additional_type_weights")
+    sources = practice.get("weight_source_by_subject")
+    if not isinstance(additions, dict) or not additions or not isinstance(sources, dict):
+        raise TemplateValidationError("Chapter practice requires additional weights and subject weight sources.")
+    source = sources.get(subject_name)
+    source_entry = next((entry for entry in weights if entry["type"] == source), None)
+    if source_entry is None:
+        raise TemplateValidationError(f"Invalid chapter practice weight source for {subject_name}: {source!r}.")
+    existing = {entry["type"] for entry in weights}
+    for name, weight in additions.items():
+        if name not in type_names or name in existing:
+            raise TemplateValidationError(f"Invalid additional chapter practice type: {name!r}.")
+        if (isinstance(weight, bool) or not isinstance(weight, (int, float))
+                or not math.isfinite(weight) or weight <= 0):
+            raise TemplateValidationError(f"Invalid chapter practice weight for {name!r}.")
+    remaining = round(source_entry["weight"] - sum(additions.values()), 6)
+    if remaining <= 0:
+        raise TemplateValidationError(f"Chapter practice additions exhaust the weight source for {subject_name}.")
+    source_entry["weight"] = remaining
+    weights.extend({"type": name, "weight": weight} for name, weight in additions.items())
+    if not math.isclose(sum(entry["weight"] for entry in weights), 1.0, abs_tol=1e-9):
+        raise TemplateValidationError(f"Chapter practice weights do not sum to 1.0 for {subject_name}.")
+    return sorted(weights, key=lambda entry: entry["type"])
+
+
 def _derived_templates(
     manifest: dict[str, Any],
     paper_specs: dict[tuple[str, str], dict[str, Any]],
@@ -313,13 +357,19 @@ def _derived_templates(
             "test_count": exam["test_count"],
             "uniqueness_scope": exam.get("uniqueness_scope", "all_papers"),
             "papers": [
-                {"id": paper["id"], "spec": Path(paper["spec"]).name}
+                {
+                    "id": paper["id"],
+                    "spec": Path(paper["spec"]).name,
+                    **({"reference_paper": paper["reference_paper"]}
+                       if "reference_paper" in paper else {}),
+                }
                 for paper in exam["papers"]
             ],
         }
         generated[Path(exam_id) / "batch.template.yaml"] = batch_spec
 
         combined_counts: dict[str, dict[str, int]] = {}
+        subject_grading: dict[str, list[dict[str, Any]]] = {}
         subject_syllabuses: dict[str, str] = {}
         for paper in exam["papers"]:
             spec = paper_specs[(exam_id, paper["id"])]
@@ -337,6 +387,12 @@ def _derived_templates(
                 counts = combined_counts.setdefault(name, {})
                 for type_name, count in by_subject[name].items():
                     counts[type_name] = counts.get(type_name, 0) + count
+                profiles = subject_grading.setdefault(name, [])
+                for section in spec["sections"]:
+                    if section.get("subject", "all") in {"all", name}:
+                        scoring = section["scoring"]
+                        if scoring not in profiles:
+                            profiles.append(scoring)
 
         for subject_name, counts in combined_counts.items():
             safe_subject = re.sub(
@@ -348,8 +404,11 @@ def _derived_templates(
                 "total_questions": target_questions,
                 "question_types": {
                     "mode": "adaptive",
-                    "types": _normalized_weights(counts),
+                    "types": _chapter_practice_weights(
+                        counts, exam.get("chapter_practice"), subject_name, type_names
+                    ),
                 },
+                "grading_profiles": subject_grading[subject_name],
             }
             generated[
                 Path(exam_id) / f"{safe_subject}_chapter_bank.template.yaml"

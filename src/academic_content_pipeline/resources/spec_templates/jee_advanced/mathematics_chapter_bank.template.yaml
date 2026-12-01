@@ -4,11 +4,42 @@ total_questions: 120
 question_types:
   mode: adaptive
   types:
-  - type: match_list
+  - type: calculation-mcq
+    weight: 0.176471
+  - type: conceptual-mcq
+    weight: 0.028824
+  - type: match-list-multichoice
     weight: 0.117647
-  - type: multiple_correct
+  - type: multiple-correct
     weight: 0.264706
-  - type: numerical
-    weight: 0.382353
-  - type: standard_mcq
-    weight: 0.235294
+  - type: numerical-answer
+    weight: 0.382352
+  - type: statement-based-4
+    weight: 0.01
+  - type: statement-based-5
+    weight: 0.01
+  - type: statement-based-6
+    weight: 0.01
+grading_profiles:
+- mode: single-choice
+  correct: 3
+  incorrect: -1
+  unanswered: 0
+- mode: conditional-multiple-choice
+  correct: 4
+  incorrect: -1
+  unanswered: 0
+  partial: true
+  partial-per-correct: 1
+- mode: numerical
+  correct: 4
+  incorrect: 0
+  unanswered: 0
+- mode: single-choice
+  correct: 4
+  incorrect: -1
+  unanswered: 0
+- mode: numerical
+  correct: 2
+  incorrect: 0
+  unanswered: 0

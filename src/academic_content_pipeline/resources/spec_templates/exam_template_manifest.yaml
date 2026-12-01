@@ -2,43 +2,76 @@ chapter_bank_target_questions: 120
 exams:
   neet_ug:
     name: NEET UG
-    test_count: 100
+    test_count: 50
     uniqueness_scope: all_papers
     instructions:
       - prompts/instructions/neet_ug/neet_ug.md
     papers:
       - id: full_paper
         spec: neet_ug/neet_ug.template.yaml
+        reference_paper: ../../../../../../question-papers-vault/previous-year-question-bank/neet-ug/2026/21-06-2026/neet-ug-2026-set-80/paper-20260623155537.pdf
   jee_main:
     name: JEE Main
-    test_count: 100
+    test_count: 50
     uniqueness_scope: all_papers
+    chapter_practice:
+      additional_type_weights:
+        statement-based-4: 0.01
+        statement-based-5: 0.01
+        statement-based-6: 0.01
+      weight_source_by_subject:
+        Mathematics: conceptual-mcq
+        Physics: statement-based-2
+        Chemistry: statement-based-2
     instructions:
       - prompts/instructions/jee_main/jee_main.md
     papers:
       - id: paper1
         spec: jee_main/jee_main.template.yaml
+        reference_paper: ../../../../../../question-papers-vault/previous-year-question-bank/jee-main/2026/2026-04-02/shift-1/202604092096865379.pdf
   jee_advanced:
     name: JEE Advanced
-    test_count: 100
+    test_count: 50
     uniqueness_scope: all_papers
+    chapter_practice:
+      additional_type_weights:
+        statement-based-4: 0.01
+        statement-based-5: 0.01
+        statement-based-6: 0.01
+      weight_source_by_subject:
+        Mathematics: conceptual-mcq
+        Physics: statement-based-2
+        Chemistry: statement-based-2
     instructions:
       - prompts/instructions/jee_advanced/paper1.md
       - prompts/instructions/jee_advanced/paper2.md
     papers:
       - id: paper1
         spec: jee_advanced/paper1.template.yaml
+        reference_paper: ../../../../../../question-papers-vault/previous-year-question-bank/jee-advanced/2026/2026-1-english.pdf
       - id: paper2
         spec: jee_advanced/paper2.template.yaml
+        reference_paper: ../../../../../../question-papers-vault/previous-year-question-bank/jee-advanced/2026/2026-2-english.pdf
   wbjee:
     name: WBJEE
-    test_count: 100
+    test_count: 50
     uniqueness_scope: all_papers
+    chapter_practice:
+      additional_type_weights:
+        statement-based-4: 0.01
+        statement-based-5: 0.01
+        statement-based-6: 0.01
+      weight_source_by_subject:
+        Mathematics: conceptual-mcq
+        Physics: statement-based-2
+        Chemistry: statement-based-2
     instructions:
       - prompts/instructions/wbjee/mathematics.md
       - prompts/instructions/wbjee/physics_chemistry.md
     papers:
       - id: mathematics
         spec: wbjee/mathematics.template.yaml
+        reference_paper: ../../../../../../question-papers-vault/wbjee/2023/2024010974.pdf
       - id: physics_chemistry
         spec: wbjee/physics_chemistry.template.yaml
+        reference_paper: ../../../../../../question-papers-vault/wbjee/2023/2024010970.pdf

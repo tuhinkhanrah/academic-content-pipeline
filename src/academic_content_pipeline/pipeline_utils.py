@@ -7,7 +7,6 @@ import base64
 import html
 import json
 import logging
-import math
 from importlib import resources
 
 import yaml
@@ -22,6 +21,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import xml.etree.ElementTree as ET
 
 from .resource_paths import resource_path
+from .grading_rules import moodle_grading_instructions
 
 logger = logging.getLogger("academic_content_pipeline")
 
@@ -402,42 +402,16 @@ def format_instruction_profile(
         if scoring:
             lines.append(f"- Scoring: {json.dumps(scoring, ensure_ascii=False, sort_keys=True)}")
             if output_format.lower() == "xml":
-                correct = float(scoring.get("correct", 0))
-                incorrect = float(scoring.get("incorrect", 0))
-                if not math.isfinite(correct) or correct <= 0:
+                types = {
+                    item.get("type") for item in section.get("question_types", [])
+                    if isinstance(item, dict)
+                }
+                try:
+                    lines.extend(f"- {item}" for item in moodle_grading_instructions(scoring, types))
+                except ValueError as exc:
                     raise ValueError(
-                        f"Section '{section.get('name', section.get('id', 'Unnamed'))}' "
-                        "must have a positive finite scoring.correct value to create "
-                        "Moodle XML grading fields."
-                    )
-                if not math.isfinite(incorrect) or incorrect > 0:
-                    raise ValueError(
-                        f"Section '{section.get('name', section.get('id', 'Unnamed'))}' "
-                        "must have a finite scoring.incorrect value that is zero or negative "
-                        "to create Moodle XML grading fields."
-                    )
-                penalty = -incorrect / correct
-                if penalty > 1:
-                    raise ValueError(
-                        f"Section '{section.get('name', section.get('id', 'Unnamed'))}' "
-                        f"has a Moodle penalty ratio greater than 1: {penalty:g}."
-                    )
-                lines.append(
-                    "- Required Moodle XML child elements for every <question> in this "
-                    "section (override any generic XML template defaults): "
-                    f"<defaultgrade>{correct:.7f}</defaultgrade>, "
-                    f"<penalty>{penalty:.7f}</penalty>."
-                )
-                lines.append(
-                    "- Include both elements directly inside each <question> node; do not "
-                    "use a generic defaultgrade value such as 1.0000000 when it differs "
-                    "from the value above."
-                )
-                lines.append(
-                    "- Set <defaultgrade> to the correct-answer mark. Set <penalty> "
-                    "to the absolute incorrect-answer mark divided by the correct-answer "
-                    "mark; use 0.0000000 when incorrect answers have no deduction."
-                )
+                        f"Section '{section.get('name', section.get('id', 'Unnamed'))}': {exc}"
+                    ) from exc
         answer_format = section.get("answer_format")
         if answer_format:
             lines.append(f"- Answer format: {json.dumps(answer_format, ensure_ascii=False, sort_keys=True)}")

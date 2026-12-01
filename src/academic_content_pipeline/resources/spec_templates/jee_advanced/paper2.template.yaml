@@ -1,3 +1,4 @@
+# Type allocations are provisional review estimates, not measured historical frequencies.
 # Structure based on prompts/instructions/jee_advanced/paper2.md.
 schema_version: '1.0'
 exam_name: JEE Advanced
@@ -47,9 +48,12 @@ instruction_profile:
       subject: Mathematics
       question_count: 4
       question_types:
-        - type: standard_mcq
-          count: 4
+        - type: conceptual-mcq
+          count: 1
+        - type: calculation-mcq
+          count: 3
       scoring:
+        mode: single-choice
         correct: 3
         incorrect: -1
         unanswered: 0
@@ -58,11 +62,12 @@ instruction_profile:
       subject: Physics
       question_count: 4
       question_types:
-        - type: diagram_image
+        - type: diagram-image
           count: 3
-        - type: statement_based_2
+        - type: statement-based-2
           count: 1
       scoring:
+        mode: single-choice
         correct: 3
         incorrect: -1
         unanswered: 0
@@ -71,15 +76,16 @@ instruction_profile:
       subject: Chemistry
       question_count: 4
       question_types:
-        - type: standard_mcq
+        - type: conceptual-mcq
           count: 1
-        - type: diagram_image
+        - type: diagram-image
           count: 1
-        - type: statement_based_2
+        - type: statement-based-2
           count: 1
-        - type: statement_based_3
+        - type: statement-based-3
           count: 1
       scoring:
+        mode: single-choice
         correct: 3
         incorrect: -1
         unanswered: 0
@@ -88,26 +94,24 @@ instruction_profile:
       subject: all
       question_count: 5
       question_types:
-        - type: multiple_correct
+        - type: multiple-correct
           count: 5
       scoring:
+        mode: conditional-multiple-choice
         correct: 4
         incorrect: -1
         unanswered: 0
         partial: true
-        partial_rules:
-          - Award +3 when all four options are correct and exactly three correct options are selected.
-          - Award +2 when at least three options are correct and exactly two correct options are selected.
-          - Award +1 when at least two options are correct and exactly one correct option is selected.
-          - Award 0 when no option is selected; otherwise apply -1 for any other selection.
+        partial-per-correct: 1
     - id: numerical
       name: Numerical Value
       subject: all
       question_count: 5
       question_types:
-        - type: numerical
+        - type: numerical-answer
           count: 5
       scoring:
+        mode: numerical
         correct: 4
         incorrect: 0
         unanswered: 0
@@ -120,9 +124,10 @@ instruction_profile:
       subject: all
       question_count: 4
       question_types:
-        - type: numerical
+        - type: numerical-answer
           count: 4
       scoring:
+        mode: numerical
         correct: 2
         incorrect: 0
         unanswered: 0
@@ -136,9 +141,12 @@ sections:
     subject: Mathematics
     question_count: 4
     question_types:
-      - type: standard_mcq
-        count: 4
+      - type: conceptual-mcq
+        count: 1
+      - type: calculation-mcq
+        count: 3
     scoring:
+      mode: single-choice
       correct: 3
       incorrect: -1
       unanswered: 0
@@ -147,11 +155,12 @@ sections:
     subject: Physics
     question_count: 4
     question_types:
-      - type: diagram_image
+      - type: diagram-image
         count: 3
-      - type: statement_based_2
+      - type: statement-based-2
         count: 1
     scoring:
+      mode: single-choice
       correct: 3
       incorrect: -1
       unanswered: 0
@@ -160,15 +169,16 @@ sections:
     subject: Chemistry
     question_count: 4
     question_types:
-      - type: standard_mcq
+      - type: conceptual-mcq
         count: 1
-      - type: diagram_image
+      - type: diagram-image
         count: 1
-      - type: statement_based_2
+      - type: statement-based-2
         count: 1
-      - type: statement_based_3
+      - type: statement-based-3
         count: 1
     scoring:
+      mode: single-choice
       correct: 3
       incorrect: -1
       unanswered: 0
@@ -177,26 +187,24 @@ sections:
     subject: all
     question_count: 5
     question_types:
-      - type: multiple_correct
+      - type: multiple-correct
         count: 5
     scoring:
+      mode: conditional-multiple-choice
       correct: 4
       incorrect: -1
       unanswered: 0
       partial: true
-      partial_rules:
-        - Award +3 when all four options are correct and exactly three correct options are selected.
-        - Award +2 when at least three options are correct and exactly two correct options are selected.
-        - Award +1 when at least two options are correct and exactly one correct option is selected.
-        - Award 0 when no option is selected; otherwise apply -1 for any other selection.
+      partial-per-correct: 1
   - id: numerical
     name: Numerical Value
     subject: all
     question_count: 5
     question_types:
-      - type: numerical
+      - type: numerical-answer
         count: 5
     scoring:
+      mode: numerical
       correct: 4
       incorrect: 0
       unanswered: 0
@@ -209,9 +217,10 @@ sections:
     subject: all
     question_count: 4
     question_types:
-      - type: numerical
+      - type: numerical-answer
         count: 4
     scoring:
+      mode: numerical
       correct: 2
       incorrect: 0
       unanswered: 0
@@ -232,15 +241,17 @@ subjects:
 question_types:
   mode: exact
   types:
-    - type: standard_mcq
-      count: 5
-    - type: diagram_image
-      count: 4
-    - type: statement_based_2
+    - type: conceptual-mcq
       count: 2
-    - type: statement_based_3
+    - type: calculation-mcq
+      count: 3
+    - type: diagram-image
+      count: 4
+    - type: statement-based-2
+      count: 2
+    - type: statement-based-3
       count: 1
-    - type: multiple_correct
+    - type: multiple-correct
       count: 15
-    - type: numerical
+    - type: numerical-answer
       count: 27

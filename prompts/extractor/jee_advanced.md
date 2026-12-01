@@ -8,27 +8,14 @@ From the current exam page image/text context, extract complete questions that c
 - If a question starts here but ends on the next page, defer it.
 - If a question ends here but started earlier, synthesize the full question now.
 
-# JEE Advanced Section Mapping
-Use visible section instructions when available.
-
-- Section 1 (single-correct MCQ): +3 / -1
-  - one correct option
-  - Defaultgrade : 3.0000000, penalty: 0.3333333
-
-- Section 2 (multi-correct MCQ): +4 / -1
-  - multiple correct options
-  - distribute credit across correct options
-  - apply the section's negative marking to incorrect selections
-  - Defaultgrade : 4.0000000, penalty: 0.2500000
-
-- Section 3 (numerical): +4 / 0
-  - one numerical answer with suitable tolerance
-  - Defaultgrade : 4.0000000, penalty: 0.0000000
-
-- Section 4 (Matching List Sets - single-correct MCQ): +4 / -1
-  - one correct matching option
-  - Defaultgrade : 4.0000000, penalty: 0.2500000
-
-Fallback when section info is absent:
-- single-correct MCQ with +4 / -1 scoring
-- Defaultgrade : 4.0000000, penalty: 0.2500000
+# Grading and section identification
+- Use only the instructions and answer key for this particular paper. Section
+  numbering, question formats, correct options and marks can change by year.
+- Preserve the source question number and section. Do not infer the section,
+  answer key, or marking scheme from the exam name or a different year's paper.
+- A select-all question may have one or more correct options.
+- Moodle's penalty is a retry penalty, not a wrong-answer deduction. Native
+  multichoice cannot implement arbitrary conditional partial-credit rules.
+  Do not substitute proportional credit or claim an unsupported rule works.
+- If the source information is missing or the scoring rule cannot be expressed
+  faithfully, flag it for review rather than inventing a grading scheme.

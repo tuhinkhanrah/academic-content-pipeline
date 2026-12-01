@@ -97,8 +97,22 @@ Standalone translation and HTML re-render commands do not backfill sidecars.
 
 This is structural/integrity preflight, not validation of syllabus completeness,
 HTML image/formula rendering, Moodle question semantics, or negative marking.
-The [course proposal generator](../bosonance-moodle-site/scripts/course-template-generator/README.md)
+The [course proposal generator](https://github.com/tuhinkhanrah/bosonance-moodle-cli/blob/main/scripts/course-template-generator/README.md)
 consumes this index; it does not duplicate PDF/YAML discovery.
+
+For new Moodle XML, the default [tagging instructions](prompts/core/naming_and_tags_rules.md)
+use kebab-case tag keys and values, such as `standard:neet-ug` and
+`typology:calculation-mcq`. The typology values correspond to the canonical
+question-type catalog; Moodle's XML question type is a separate field. AI
+classification needs review, particularly when a type is ambiguous. Updating
+the prompt does not rewrite existing XML or tags already imported into Moodle.
+Generated statement-based questions use exact counts from two through six.
+Older `statement-based-multi` files and checkpoints are not automatically
+reclassified; review their questions before assigning an exact count. Preserve
+historical questions with more than six statements without truncating them.
+Do not resume an older in-progress extraction using the new tagging rules
+without reviewing its saved batches; use a fresh extraction to avoid mixing
+tag conventions.
 
 ### NCERT Exemplar crosswalk
 
@@ -150,7 +164,7 @@ Source-set/language boundaries and the Class 11 mock rule remain unchanged
 PYTHONPATH=src python -m academic_content_pipeline.chapter_index \
   --source-root ../competitive-exams-chapters \
   --output-root ../competitive-exams-chapters-moodle \
-  --exemplar-map ../competitive-exams-chapters-moodle/ncert-exemplar-map.json \
+  --exemplar-map ../competitive-exams-chapters-moodle/ncert-exemplar-map.review.json \
   --exemplar-source-root ../question-papers-vault/ncert-exemplar-question-bank \
   --exemplar-output-root ../question-papers-vault-moodle/ncert-exemplar-question-bank \
   --language english --language english,bengali --language english,hindi \
@@ -174,9 +188,9 @@ title becomes the index's display title (`title_origin:
 reviewed-exemplar-crosswalk`). This resolves OCR heading/cover-page ambiguity
 without changing source IDs, running OCR/AI, or editing generated tutorials.
 
-[`chapter-index-exemplar.json`](../competitive-exams-chapters-moodle/chapter-index-exemplar.json)
-is an older integration snapshot of 80 `ncert` chapters. Rebuild it to include
-the Class 12 p-block mapping and check current language-specific readiness.
+An earlier integration snapshot covered 80 `ncert` chapters but is not
+included in the current checkout. Build a fresh index using the reviewed map
+to include the Class 12 p-block mapping and check language-specific readiness.
 `ncert-old` is not automatically assigned the `ncert` crosswalk; it remains
 explicitly unmapped until separately mapped. No Exemplar source/XML files are
 copied or rewritten, and generated question types/grades remain authoritative.
@@ -233,6 +247,96 @@ Specify exactly one input source: `--input-file` or `--input-dir`.
 | `--instruction-page-model-name NAME` | Gemini model used to classify the instruction page; defaults to `--model-name`. | `--model-name` |
 | `--resume` | Resume from validated per-batch checkpoints. | False |
 | `--verify-online` | Verify extracted answers online. | False |
+| `--grading-profile PATH` | Apply a reviewed, PDF-specific section mapping and answer key to XML extraction. Requires `--input-file`. | None |
+
+#### Reviewed historical-paper grading
+
+Scoring and section boundaries change between papers. Prepare a separate
+profile from the particular paper's instructions and verified answer key;
+never copy current mock-paper rules into a historical paper without checking.
+For example:
+
+```yaml
+source-sha256: "REPLACE_WITH_LOWERCASE_SHA256_OF_THE_PDF"
+sections:
+  category-1:
+    mode: single-choice
+    correct: 1
+    incorrect: -0.25
+    unanswered: 0
+  category-3:
+    mode: proportional-multiple-choice
+    correct: 2
+    incorrect: 0
+    unanswered: 0
+    partial: true
+  numerical:
+    mode: numerical
+    correct: 4
+    incorrect: -1
+    unanswered: 0
+  conditional:
+    mode: conditional-multiple-choice
+    correct: 4
+    incorrect: -1
+    unanswered: 0
+    partial: true
+    partial-per-correct: 1
+questions:
+  "1":
+    section: category-1
+    correct-options: [2]
+  "2":
+    section: category-3
+    correct-options: [1, 3]
+  "3":
+    section: numerical
+    answers:
+      - value: "3.14"
+        tolerance: "0.01"
+  "4":
+    section: conditional
+    correct-options: [2, 4]
+```
+
+Obtain the digest with `sha256sum paper.pdf`. Use the source question number
+as a quoted, unique key and list correct option positions starting at 1 in
+source order. For numerical questions provide the reviewed values and
+tolerances; extracted values must match. This example is illustrative, not a
+historical paper's key. Include exactly the questions in the requested page
+range; missing, duplicate or unassigned IDs fail validation. A profile is
+bound to the PDF digest and its contents and extraction prompt files are bound
+to the checkpoint. A changed profile or prompt requires a fresh extraction. Review transcription, option order,
+explanations and numerical tolerances before importing: grading validation
+does not verify OCR or the supplied key.
+
+The profile supports native single-choice, numerical without deductions, and
+proportional multiple-choice with zero if any wrong option is selected.
+Negative numerical answers use `bsnegativenum`; conditional multiple-response
+answers use `bsconditional`. Install the corresponding Moodle question-type
+plugins from the `bosonance-moodle-plugins` repository (`qtype/`)
+before importing those XML types. They target Moodle 5.3.1 and are alpha;
+test on an isolated site before production use. Qbank preview/import also
+requires `local_bosonanceqbank` 1.3.8 or newer. The conditional type supports the
+specific rule expressed by `partial-per-correct`: full marks for all correct
+and no wrong selections, that many marks per selected correct option for a
+proper subset, and `incorrect` if any wrong option is selected. Other
+conditional rules are rejected. Moodle fractions have finite precision and
+XML import accepts only its standard answer fractions; unsupported ratios are
+rejected and some representable thirds are approximate. Use deferred feedback
+and keep each quiz slot mark equal to its question's `defaultgrade`. Changing
+the slot mark later can rescale existing attempts. Cross-course restore from a
+separate question bank with embedded files has not been validated; test the
+intended backup and restore workflow separately. Without a profile, extraction
+remains available but its grading is unverified.
+
+NCERT Exemplar extraction currently emits native multi-response and matching
+questions, which do not enforce all-or-nothing grading. The separately
+installed `bsexactmulti` and `bsexactmatch` plugins implement only +4/-1
+all-or-nothing; the Exemplar source does not establish that deduction. The
+extractor does not automatically produce or convert to these types. Use them
+only after independently reviewing the quiz policy and conversion; no
+automatic exact-matching conversion is currently provided.
 
 ### `generate-questions`
 
@@ -390,7 +494,7 @@ These options are available to task subcommands.
 | `--pdf-rules-html PATH` | HTML PDF rules. | `prompts/core/pdf_html_rules.md` |
 | `--pdf-rules-tex PATH` | TeX PDF rules. | `prompts/core/pdf_tex_rules.md` |
 | `--reasoning-rules PATH` | Step-by-step reasoning and solution rules. | `prompts/core/reasoning_rules.md` |
-| `--mcq-types PATH` | MCQ type registry YAML. | Built-in catalog |
+| `--question-types PATH` | Question-type catalog YAML in `question-types` format. | Built-in catalog |
 | `--model-name NAME` | Gemini model name. | `gemini-flash-latest` |
 | `--ocr-model NAME`, `--model NAME` | Mistral OCR model name. | `MISTRAL_OCR_MODEL` or `mistral-ocr-latest` |
 | `--agent-name NAME` | Managed agent identifier. | `antigravity-preview-09-2026` |
@@ -534,6 +638,14 @@ temporary XML/cache files are removed after the type succeeds. If a chunk fails,
 validated chunks are retained for resume and the failed XML is saved under the
 chapter's hidden `.failed/` directory. Failed artifacts are diagnostic only
 and are not included in combined Moodle XML.
+For generated Moodle XML, malformed XML, invalid question structure or counts,
+and applicable grading validation failures trigger up to three generation
+attempts per request. Failed responses are saved in `.failed/`; only validated
+responses are cached or published. Translation chunks also retry validation up
+to three times. These attempts are separate from API-error `--retry-limit`.
+Agent environments are deleted on normal completion and handled failures;
+cleanup errors are reported. Abrupt process termination or an API failure
+before an environment ID is returned can still require manual cleanup.
 
 To migrate legacy adaptive outputs without generating questions, stop all
 writers and first run a read-only check:
@@ -666,7 +778,9 @@ output folder slug: the NEET batch example uses
 `--top-category` is omitted.
 Checkpoints created or migrated without a year category will not resume with
 `--year` unless their categories and hashes are migrated; use a separate output
-directory or migrate them safely before resuming.
+directory or migrate them safely before resuming. `scripts/migrate_exam_practice_outputs.py`
+preserves per-test and per-paper category suffixes when migrating or
+recategorizing checkpoints using the current scheme.
 Checkpoints using the older shared category scheme cannot resume with the new
 per-paper scheme; use a new output directory or `--force` for a fresh run.
 
@@ -836,6 +950,22 @@ python scripts/cleanup.py all
 
 - Subject chapter-bank templates are under `src/academic_content_pipeline/resources/spec_templates/<exam>/`.
 - The exam manifest is `src/academic_content_pipeline/resources/spec_templates/exam_template_manifest.yaml`.
+- Exam type mixes are provisional review estimates, **not measured historical probabilities**. They retain the previous paper-style allocations and split the former general MCQs into calculation/conceptual shares of 80/20 for Mathematics, 60/40 for Physics, 40/60 for Chemistry and 10/90 for Biology (rounded to whole questions per section). Subject chapter-bank weights are derived from those paper counts, with manifest-defined practice-only adjustments. JEE Main, JEE Advanced, and WBJEE chapter banks include four-, five-, and six-statement single-choice patterns as optional 1% preferences each, not mandatory counts or claims about past-paper frequencies. Adaptive planning may omit unsuitable patterns. The existing multiple-correct type and its grading profiles remain separate; these statement patterns do not represent multiple-response questions. Mock-paper allocations are unchanged. Styles can overlap; each allocation chooses one primary style. Review these estimates against classified papers before treating them as historical frequencies.
+- Question types use `resources/catalogs/question-types.yaml`. The former `mcq_types.yaml`, its names and IDs, and the pipeline CLI option `--mcq-types` are no longer supported. Update custom specs and catalogs explicitly; the old numerical type is ambiguous and must be reviewed as either `calculation-mcq` or `numerical-answer`. Separate-output filenames use underscore-normalized type names (for example `calculation_mcq`); use a fresh output root when regenerating rather than mixing them with old checkpoints or question banks.
+- Paper section `scoring` declares a `mode` and correct, incorrect, and unanswered marks. Supported modes are `single-choice`, `numerical`, `proportional-multiple-choice` (credit proportional to correct selections, zero if any incorrect option is selected), and `conditional-multiple-choice` (numeric `partial-per-correct`, not free-text `partial_rules`). Chapter-bank `grading_profiles` are derived from paper sections. The shared grading code uses these rules rather than exam names. Adaptive chapter XML requires `grading_profiles`; multiple-response paper sections require an explicit mode.
+- Generation supplies an explicit `grading-policy:policy-N` Moodle tag contract. The model identifies the correct options with positive fractions totaling 100, or supplies accepted numerical values and tolerances. The shared finalizer applies the same grading implementation as reviewed extraction: JEE Advanced Section 2 becomes `bsconditional` (+4 full, +1 per correct-only partial selection, -1 if any wrong selection); JEE Main negative numerical becomes `bsnegativenum`; WBJEE Category-3 remains native proportional `multichoice` with `single=false`, even when only one option is correct. Missing policy tags can be resolved only when exactly one policy matches the answer format; ambiguous, unknown and incompatible tags are rejected. Full-paper generation also verifies each section's question count. Multiple chapter policies sharing an answer format (for example 2-mark and 4-mark numerical) require explicit tags; the model's policy assignment still requires content/section review.
+- For deferred-feedback single-choice questions, incorrect answer fractions—not the retry penalty—encode negative marks, and quiz slot marks must match the specified question marks. Existing single-policy single-choice validation remains strict. Custom types require their corresponding plugins to be installed and verified on the target Moodle site before import; offline generation does not inspect a live site's installed plugins. Generation/finalization tests do not certify the factual correctness of AI answers or OCR. XML generation with an instruction Markdown file requires a structured `--spec`; prose alone is not a verified grading contract. Extraction still requires a reviewed `--grading-profile` for verified historical scoring. Inspect previously completed XML before reuse; old cached outputs are not automatically migrated or certified.
+- A custom chapter spec can declare a single shared rule, for example:
+
+  ```yaml
+  grading_profiles:
+    - mode: single-choice
+      correct: 4
+      incorrect: -1
+      unanswered: 0
+  ```
+
+  The generator includes the corresponding grading instructions and validates newly generated single-choice XML. Multiple profiles are supported through the per-question policy tags above; numerical tolerances and answer correctness must still be reviewed. XML validation failures, including invalid policy assignments, trigger up to three generation attempts; invalid full-paper responses are retained under `.failed/` and are not published to the successful-response cache. A failed cached override is rejected without making a new AI call.
 - Prompt rules are under `prompts/core/`, `prompts/extractor/`, `prompts/generator/`, `prompts/instructions/`, and `prompts/translator/`.
 - Question generation and extraction rebuild combined XML only when `--rebuild-combined-xml` is supplied. Paper generation continues to rebuild after successful jobs.
 - Run `python scripts/rebuild_combined_moodle_xml.py --output-root PATH [--subtree RELATIVE_PATH]` to rebuild hierarchical combined XML from existing outputs.

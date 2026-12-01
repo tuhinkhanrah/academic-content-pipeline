@@ -1,4 +1,4 @@
-You are planning a chapter-specific NEET UG question-bank allocation.
+You are planning a chapter-specific question-bank allocation for the target standard below.
 
 Target question count: {{target_questions}}. This is a target and a hard upper limit, not a required exact count.
 Target standard: {{standards}}
@@ -15,7 +15,7 @@ Allowed question types and subject-profile weights:
 Choose the question types and counts that are genuinely supported by this chapter. Use the profile weights as preferences, not quotas. A type may receive zero questions when the chapter does not support good, distinct questions of that type. Do not invent content merely to fill the target. Prefer a smaller high-quality allocation over forced or repetitive questions.
 
 Return only valid JSON in this exact shape:
-{"allocations":[{"type":"standard_mcq","count":12}]}
+{"allocations":[{"type":"conceptual-mcq","count":12}]}
 
 Rules:
 - Use only the listed canonical type names in `type`.

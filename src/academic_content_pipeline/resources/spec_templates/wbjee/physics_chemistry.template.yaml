@@ -1,3 +1,4 @@
+# Type allocations are provisional review estimates, not measured historical frequencies.
 # Structure based on prompts/instructions/wbjee/physics_chemistry.md.
 schema_version: '1.0'
 exam_name: WBJEE
@@ -46,17 +47,20 @@ instruction_profile:
       subject: Physics
       question_count: 30
       question_types:
-        - type: standard_mcq
-          count: 14
-        - type: diagram_image
+        - type: conceptual-mcq
+          count: 6
+        - type: calculation-mcq
+          count: 8
+        - type: diagram-image
           count: 9
-        - type: match_list
+        - type: match-list-multichoice
           count: 2
-        - type: statement_based_2
+        - type: statement-based-2
           count: 3
-        - type: statement_based_3
+        - type: statement-based-3
           count: 2
       scoring:
+        mode: single-choice
         correct: 1
         incorrect: -0.25
         unanswered: 0
@@ -65,13 +69,16 @@ instruction_profile:
       subject: Physics
       question_count: 5
       question_types:
-        - type: standard_mcq
+        - type: conceptual-mcq
+          count: 1
+        - type: calculation-mcq
+          count: 1
+        - type: diagram-image
           count: 2
-        - type: diagram_image
-          count: 2
-        - type: statement_based_2
+        - type: statement-based-2
           count: 1
       scoring:
+        mode: single-choice
         correct: 2
         incorrect: -0.5
         unanswered: 0
@@ -80,32 +87,33 @@ instruction_profile:
       subject: Physics
       question_count: 5
       question_types:
-        - type: multiple_correct
+        - type: multiple-correct
           count: 5
       scoring:
+        mode: proportional-multiple-choice
         correct: 2
         incorrect: 0
         unanswered: 0
         partial: true
-        partial_rules:
-          - Award partial marks as 2 times the number of correct options selected divided by the total number of correct options, only when every selected option is correct.
-          - Award zero if any incorrect option is selected.
     - id: chemistry_category_1
       name: Chemistry Category 1
       subject: Chemistry
       question_count: 30
       question_types:
-        - type: standard_mcq
-          count: 23
-        - type: diagram_image
+        - type: conceptual-mcq
+          count: 14
+        - type: calculation-mcq
+          count: 9
+        - type: diagram-image
           count: 1
-        - type: match_list
+        - type: match-list-multichoice
           count: 1
-        - type: statement_based_2
+        - type: statement-based-2
           count: 3
-        - type: statement_based_3
+        - type: statement-based-3
           count: 2
       scoring:
+        mode: single-choice
         correct: 1
         incorrect: -0.25
         unanswered: 0
@@ -114,11 +122,14 @@ instruction_profile:
       subject: Chemistry
       question_count: 5
       question_types:
-        - type: standard_mcq
-          count: 4
-        - type: match_list
+        - type: conceptual-mcq
+          count: 2
+        - type: calculation-mcq
+          count: 2
+        - type: match-list-multichoice
           count: 1
       scoring:
+        mode: single-choice
         correct: 2
         incorrect: -0.5
         unanswered: 0
@@ -127,16 +138,14 @@ instruction_profile:
       subject: Chemistry
       question_count: 5
       question_types:
-        - type: multiple_correct
+        - type: multiple-correct
           count: 5
       scoring:
+        mode: proportional-multiple-choice
         correct: 2
         incorrect: 0
         unanswered: 0
         partial: true
-        partial_rules:
-          - Award partial marks as 2 times the number of correct options selected divided by the total number of correct options, only when every selected option is correct.
-          - Award zero if any incorrect option is selected.
 sections:
   - id: physics_category_1
     name: Physics Category 1
@@ -145,17 +154,20 @@ sections:
     question_number_start: 1
     question_number_end: 30
     question_types:
-      - type: standard_mcq
-        count: 14
-      - type: diagram_image
+      - type: conceptual-mcq
+        count: 6
+      - type: calculation-mcq
+        count: 8
+      - type: diagram-image
         count: 9
-      - type: match_list
+      - type: match-list-multichoice
         count: 2
-      - type: statement_based_2
+      - type: statement-based-2
         count: 3
-      - type: statement_based_3
+      - type: statement-based-3
         count: 2
     scoring:
+      mode: single-choice
       correct: 1
       incorrect: -0.25
       unanswered: 0
@@ -166,13 +178,16 @@ sections:
     question_number_start: 31
     question_number_end: 35
     question_types:
-      - type: standard_mcq
+      - type: conceptual-mcq
+        count: 1
+      - type: calculation-mcq
+        count: 1
+      - type: diagram-image
         count: 2
-      - type: diagram_image
-        count: 2
-      - type: statement_based_2
+      - type: statement-based-2
         count: 1
     scoring:
+      mode: single-choice
       correct: 2
       incorrect: -0.5
       unanswered: 0
@@ -183,16 +198,14 @@ sections:
     question_number_start: 36
     question_number_end: 40
     question_types:
-      - type: multiple_correct
+      - type: multiple-correct
         count: 5
     scoring:
+      mode: proportional-multiple-choice
       correct: 2
       incorrect: 0
       unanswered: 0
       partial: true
-      partial_rules:
-        - Award partial marks as 2 times the number of correct options selected divided by the total number of correct options, only when every selected option is correct.
-        - Award zero if any incorrect option is selected.
   - id: chemistry_category_1
     name: Chemistry Category 1
     subject: Chemistry
@@ -200,17 +213,20 @@ sections:
     question_number_start: 41
     question_number_end: 70
     question_types:
-      - type: standard_mcq
-        count: 23
-      - type: diagram_image
+      - type: conceptual-mcq
+        count: 14
+      - type: calculation-mcq
+        count: 9
+      - type: diagram-image
         count: 1
-      - type: match_list
+      - type: match-list-multichoice
         count: 1
-      - type: statement_based_2
+      - type: statement-based-2
         count: 3
-      - type: statement_based_3
+      - type: statement-based-3
         count: 2
     scoring:
+      mode: single-choice
       correct: 1
       incorrect: -0.25
       unanswered: 0
@@ -221,11 +237,14 @@ sections:
     question_number_start: 71
     question_number_end: 75
     question_types:
-      - type: standard_mcq
-        count: 4
-      - type: match_list
+      - type: conceptual-mcq
+        count: 2
+      - type: calculation-mcq
+        count: 2
+      - type: match-list-multichoice
         count: 1
     scoring:
+      mode: single-choice
       correct: 2
       incorrect: -0.5
       unanswered: 0
@@ -236,16 +255,14 @@ sections:
     question_number_start: 76
     question_number_end: 80
     question_types:
-      - type: multiple_correct
+      - type: multiple-correct
         count: 5
     scoring:
+      mode: proportional-multiple-choice
       correct: 2
       incorrect: 0
       unanswered: 0
       partial: true
-      partial_rules:
-        - Award partial marks as 2 times the number of correct options selected divided by the total number of correct options, only when every selected option is correct.
-        - Award zero if any incorrect option is selected.
 subjects:
   - name: Physics
     total_questions: 40
@@ -256,15 +273,17 @@ subjects:
 question_types:
   mode: exact
   types:
-    - type: standard_mcq
-      count: 43
-    - type: diagram_image
+    - type: conceptual-mcq
+      count: 23
+    - type: calculation-mcq
+      count: 20
+    - type: diagram-image
       count: 12
-    - type: match_list
+    - type: match-list-multichoice
       count: 4
-    - type: statement_based_2
+    - type: statement-based-2
       count: 7
-    - type: statement_based_3
+    - type: statement-based-3
       count: 4
-    - type: multiple_correct
+    - type: multiple-correct
       count: 10

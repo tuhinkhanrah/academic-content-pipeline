@@ -37,17 +37,17 @@ instruction_profile:
 total_questions: 10
 marks_per_question: 1
 question_types:
-- type: standard_mcq
+- type: conceptual-mcq
+  count: 2
+- type: calculation-mcq
   count: 3
-- type: assertion_reason
+- type: assertion-reason
   count: 1
-- type: statement_based_2
+- type: statement-based-2
   count: 1
-- type: match_list
+- type: match-list-multichoice
   count: 1
-- type: diagram_image
+- type: diagram-image
   count: 1
 - type: sequencing
   count: 1
-- type: numerical
-  count: 2

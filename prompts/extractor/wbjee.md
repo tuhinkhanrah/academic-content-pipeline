@@ -8,21 +8,13 @@ From the current exam page image/text context, extract complete questions that c
 - Defer questions that start here and end on the next page.
 - Synthesize full question when it ends on the current page.
 
-# WBJEE Categories
-- Category 1 (single-correct): +1 / -0.25
-  - one correct option
-  - Defaultgrade : 1.0000000, penalty: 0.2500000
-
-- Category 2 (single-correct): +2 / -0.5
-  - one correct option
-  - Defaultgrade : 2.0000000, penalty: 0.2500000
-
-- Category 3 (multi-correct): +2 / 0
-  - multiple correct options
-  - distribute credit equally across correct options
-  - no penalty for incorrect options
-  - Defaultgrade : 2.0000000, penalty: 0.0000000
-
-Fallback when category info is absent:
-- treat as Category 1 scoring and one-correct behavior.
-- Defaultgrade : 1.0000000, penalty: 0.2500000
+# Grading and category identification
+- Use the categories, marking instructions, and answer key for this specific
+  paper. Preserve the source question number and category; do not assume a
+  category or apply another year's rules when the source information is absent.
+- Moodle's penalty is a retry penalty, not a wrong-answer deduction.
+- Where a paper awards proportional credit only for correct selections and
+  zero if any incorrect option is selected, assigning zero to wrong options
+  would be incorrect: it would still award credit for mixed selections.
+- If category, answer key, or scoring is unknown, or the rule cannot be
+  expressed faithfully, flag the question for review instead of guessing.

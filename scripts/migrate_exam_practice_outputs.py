@@ -81,6 +81,9 @@ def _updates_for_tree(
         category_path = build_exam_practice_paper_category_path(
             top_category, exam_name, year, languages
         )
+        category_scheme = configuration.get("category_scheme")
+        if category_scheme not in (None, "test_set_paper_v1"):
+            raise ValueError(f"Unsupported checkpoint category scheme: {manifest_path}")
         previous_category = None
         if previous_exam_name is not None:
             previous_category = category_path.replace(
@@ -108,6 +111,17 @@ def _updates_for_tree(
             output_path = (manifest_path.parent / output_file).resolve()
             if not output_path.is_relative_to(manifest_path.parent.resolve()):
                 raise ValueError(f"Output path escapes its manifest directory: {output_file}")
+            suffix = ""
+            if category_scheme == "test_set_paper_v1":
+                test_index = item.get("test_index")
+                paper_id = item.get("paper_id")
+                if (
+                    type(test_index) is not int or test_index < 1
+                    or not isinstance(paper_id, str)
+                    or not re.fullmatch(r"[a-z0-9-](?:[a-z0-9_-]*[a-z0-9-])?", paper_id)
+                ):
+                    raise ValueError(f"Invalid test set or paper identity in {manifest_path}")
+                suffix = f"/test_{test_index:03d}/{paper_id}"
             try:
                 original = output_path.read_bytes()
                 expected_hash = item.get("output_sha256")
@@ -123,11 +137,11 @@ def _updates_for_tree(
                         quiz.tag != "quiz"
                         or len(categories) != 1
                         or quiz[0] is not categories[0]
-                        or categories[0].findtext("category/text") != saved_category
+                        or categories[0].findtext("category/text") != saved_category + suffix
                     ):
                         raise ValueError(f"Output category does not match checkpoint: {output_path}")
                 updated_xml = set_moodle_category(
-                    original.decode("utf-8-sig"), category_path
+                    original.decode("utf-8-sig"), category_path + suffix
                 ).encode("utf-8")
             except (OSError, UnicodeError, ValueError, ET.ParseError) as exc:
                 raise ValueError(f"Unable to migrate output {output_path}: {exc}") from exc

@@ -38,6 +38,21 @@
   $$\text{Marks} = \frac{2 \times (\text{Number of correct options marked})}{\text{Total number of correct options}}$$
 * **Unattempted:** Fetch zero marks.
 
+#### Moodle XML grading contract
+
+Category-3 uses `proportional-multiple-choice`: native `type="multichoice"`,
+`single=false`, full mark 2, incorrect 0, unanswered 0. Keep multi-response
+format even when only one option is correct. Identify every correct option;
+the pipeline divides 100 equally among them and assigns -100 to each incorrect
+option, so any incorrect selection scores zero. Do not substitute all-or-nothing
+or fixed-per-option partial credit. Categories 1 and 2 use single-choice
+policies with full marks 1 and 2 respectively, and wrong fraction -25.
+For generation retain each supplied `grading-policy:policy-N` tag. For
+extraction preserve source IDs and option order; use the reviewed paper-specific
+key and policy, not an assumed policy based on the exam name.
+Use deferred feedback, zero retry penalty, and quiz slot marks equal to the
+question's full mark.
+
 ---
 
 ### 🖊️ OMR Sheet Instructions

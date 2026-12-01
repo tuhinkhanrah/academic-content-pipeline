@@ -4,21 +4,30 @@ total_questions: 120
 question_types:
   mode: adaptive
   types:
-  - type: assertion_reason
+  - type: assertion-reason
     weight: 0.1
-  - type: diagram_image
+  - type: calculation-mcq
+    weight: 0.044444
+  - type: conceptual-mcq
+    weight: 0.355556
+  - type: diagram-image
     weight: 0.033333
-  - type: match_list
+  - type: match-list-multichoice
     weight: 0.077778
   - type: sequencing
     weight: 0.022222
-  - type: standard_mcq
-    weight: 0.4
-  - type: statement_based_2
+  - type: statement-based-2
     weight: 0.133333
-  - type: statement_based_3
+  - type: statement-based-3
     weight: 0.122222
-  - type: statement_based_4
+  - type: statement-based-4
     weight: 0.066667
-  - type: statement_based_multi
-    weight: 0.044445
+  - type: statement-based-5
+    weight: 0.022222
+  - type: statement-based-6
+    weight: 0.022223
+grading_profiles:
+- mode: single-choice
+  correct: 4
+  incorrect: -1
+  unanswered: 0

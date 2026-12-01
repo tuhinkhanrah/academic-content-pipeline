@@ -1,0 +1,160 @@
+# Question-type catalog for generation.
+# Each allocation selects one entry; diagrams and calculations may also occur
+# in other entries and do not determine the Moodle answer format.
+schema-version: 1
+question-types:
+  - id: mcq-conceptual-001
+    name: conceptual-mcq
+    display-name: Conceptual MCQ
+    moodle-xml-type: multichoice
+    single: true
+    description: >-
+      Test understanding or application of a concept without requiring a
+      quantitative calculation. Provide plausible options with exactly one
+      correct answer and explain the reasoning. Use Moodle multichoice with
+      single=true; do not make a numeric calculation the primary task.
+
+  - id: mcq-calculation-001
+    name: calculation-mcq
+    display-name: Calculation MCQ
+    moodle-xml-type: multichoice
+    single: true
+    description: >-
+      Require the learner to calculate a quantitative result from the given
+      data, relationships, and any stated assumptions or constants. Provide
+      numerical answer options with exactly one correct answer and a worked
+      solution, including units when applicable. Use Moodle multichoice with
+      single=true. Do not substitute recall, definition, or concept recognition
+      for the calculation.
+
+  - id: mcq-assert-001
+    name: assertion-reason
+    display-name: Assertion-Reason MCQ
+    moodle-xml-type: multichoice
+    single: true
+    description: >-
+      Provide an assertion and a reason. Ask the learner to evaluate both and
+      their explanatory relationship. Use Moodle multichoice with single=true
+      and exactly one correct conclusion; explain both statements.
+
+  - id: mcq-stmt-2-001
+    name: statement-based-2
+    display-name: Two-Statement MCQ
+    moodle-xml-type: multichoice
+    single: true
+    description: >-
+      Provide exactly two statements and ask the learner to evaluate them.
+      Use Moodle multichoice with single=true and exactly one correct conclusion;
+      explain the evaluation of each statement.
+
+  - id: mcq-stmt-3-001
+    name: statement-based-3
+    display-name: Three-Statement MCQ
+    moodle-xml-type: multichoice
+    single: true
+    description: >-
+      Provide exactly three statements and ask the learner to evaluate them.
+      Use Moodle multichoice with single=true and exactly one correct conclusion;
+      explain the evaluation of each statement.
+
+  - id: mcq-stmt-4-001
+    name: statement-based-4
+    display-name: Four-Statement MCQ
+    moodle-xml-type: multichoice
+    single: true
+    description: >-
+      Provide exactly four statements and ask the learner to evaluate them.
+      Use Moodle multichoice with single=true and exactly one correct conclusion;
+      explain the evaluation of each statement.
+
+  - id: mcq-stmt-5-001
+    name: statement-based-5
+    display-name: Five-Statement MCQ
+    moodle-xml-type: multichoice
+    single: true
+    description: >-
+      Provide exactly five statements and ask the learner to evaluate them.
+      Use Moodle multichoice with single=true and exactly one correct conclusion;
+      explain the evaluation of each statement.
+
+  - id: mcq-stmt-6-001
+    name: statement-based-6
+    display-name: Six-Statement MCQ
+    moodle-xml-type: multichoice
+    single: true
+    description: >-
+      Provide exactly six statements and ask the learner to evaluate them.
+      Use Moodle multichoice with single=true and exactly one correct conclusion;
+      explain the evaluation of each statement.
+
+  - id: match-native-001
+    name: match-list-matching
+    display-name: Native Matching
+    moodle-xml-type: matching
+    description: >-
+      Provide list items to be matched individually. Use Moodle matching
+      subquestions with the correct match for each item; provide a clear
+      explanation of the matches. Do not use a single combined MCQ answer.
+
+  - id: match-multichoice-001
+    name: match-list-multichoice
+    display-name: Match/List MCQ
+    moodle-xml-type: multichoice
+    single: true
+    description: >-
+      Provide two lists and ask for their complete mapping. Use Moodle
+      multichoice with single=true, one correct mapping among the options,
+      and an explanation of the matches. Do not use matching subquestions.
+
+  - id: mcq-diagram-001
+    name: diagram-image
+    display-name: Diagram/Image-Based MCQ
+    moodle-xml-type: multichoice
+    single: true
+    description: >-
+      Require interpretation of a provided diagram, image, chart, graph, or
+      other visual to answer the question. Use Moodle multichoice with
+      single=true and exactly one correct option. Include the required visual
+      and explain how it leads to the answer.
+
+  - id: mcq-seq-001
+    name: sequencing
+    display-name: Sequencing MCQ
+    moodle-xml-type: multichoice
+    single: true
+    description: >-
+      Ask for the order of events, steps, or processes. Use Moodle multichoice
+      with single=true and exactly one correct complete sequence among the
+      options. Explain why the sequence is correct.
+
+  - id: numeric-response-001
+    name: numerical-answer
+    display-name: Numerical Answer
+    moodle-xml-type: numerical
+    description: >-
+      Require the learner to calculate and enter a numeric answer from the
+      given data, relationships, and stated assumptions or constants. Use
+      Moodle numerical, not multichoice; provide the correct value and the
+      specified tolerance and unit handling, and show the worked solution.
+      Do not provide answer options. Native numerical cannot deduct marks for
+      unmatched responses; a compatible custom Moodle type is required for
+      such grading. With a structured grading contract, retain its assigned
+      grading-policy tag and provide accepted values and explicit tolerances;
+      the pipeline finalizes negative numerical policies as bsnegativenum.
+
+  - id: mcq-multi-correct-001
+    name: multiple-correct
+    display-name: Multiple-Correct MCQ
+    moodle-xml-type: multichoice
+    single: false
+    description: >-
+      Ask the learner to select all correct options. Depending on the source
+      instructions, one or more options may be correct. Use Moodle multichoice with single=false; set answer
+      fractions according to the explicitly configured exam grading rule.
+      A compatible custom Moodle type is required when the rule cannot be
+      represented by native multichoice. With a structured grading contract,
+      retain its assigned grading-policy tag and identify all correct options
+      with positive fractions totaling 100; the pipeline finalizes conditional
+      policies as bsconditional and proportional policies as native multichoice.
+      Keep single=false even when only one option is correct.
+      Explain which options are correct and why.

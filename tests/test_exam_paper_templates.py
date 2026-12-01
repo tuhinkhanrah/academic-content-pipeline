@@ -1,16 +1,25 @@
 import unittest
 import tempfile
+import re
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from academic_content_pipeline.content_processors import (
+    _validate_chapter_grading_support,
     build_global_difficulty_hint,
     build_paper_metadata,
     build_subject_difficulty_contract,
     build_question_type_contract,
+    parse_adaptive_question_type_plan,
+    resolve_adaptive_question_type_profile,
 )
+from academic_content_pipeline.grading_rules import grading_rule, validate_single_choice_xml
+from academic_content_pipeline.assessment_grading import finalize_generated_grading, grading_policies
 from academic_content_pipeline.paper_batch import PaperBatchRunner, _read_spec
 from academic_content_pipeline.template_tools import (
     DEFAULT_MANIFEST_PATH,
+    TemplateValidationError,
+    _chapter_practice_weights,
     generate_exam_templates,
     validate_exam_templates,
 )
@@ -25,24 +34,144 @@ TEMPLATE_ROOT = (
     / "resources"
     / "spec_templates"
 )
-MCQ_TYPES_PATH = (
+QUESTION_TYPES_PATH = (
     REPOSITORY_ROOT
     / "src"
     / "academic_content_pipeline"
     / "resources"
     / "catalogs"
-    / "mcq_types.yaml"
+    / "question-types.yaml"
 )
 
 
 class ExamPaperTemplateTests(unittest.TestCase):
+    def test_all_six_exam_papers_finalize_their_section_policies_and_counts(self):
+        for exam, paper in (
+            ("neet_ug", "neet_ug"), ("jee_main", "jee_main"),
+            ("jee_advanced", "paper1"), ("jee_advanced", "paper2"),
+            ("wbjee", "mathematics"), ("wbjee", "physics_chemistry"),
+        ):
+            spec = _read_spec(TEMPLATE_ROOT / exam / f"{paper}.template.yaml")
+            root = ET.Element("quiz")
+            expected_types = []
+            expected_marks = []
+            for index, policy in enumerate(grading_policies(spec), 1):
+                scoring = policy["scoring"]
+                mode = scoring["mode"]
+                numerical = mode == "numerical"
+                for _ in range(policy["count"]):
+                    question = ET.SubElement(root, "question", type="numerical" if numerical else "multichoice")
+                    ET.SubElement(ET.SubElement(question, "name"), "text").text = f"Question {len(root)}"
+                    if not numerical:
+                        ET.SubElement(question, "single").text = "true" if mode == "single-choice" else "false"
+                    answers = [(100, "2")] if numerical else (
+                        [(100, "A"), (0, "B"), (0, "C"), (0, "D")] if mode == "single-choice"
+                        else [(50, "A"), (0, "B"), (50, "C"), (0, "D")]
+                    )
+                    for fraction, text in answers:
+                        answer = ET.SubElement(question, "answer", fraction=str(fraction))
+                        ET.SubElement(answer, "text").text = text
+                        if numerical:
+                            ET.SubElement(answer, "tolerance").text = "0"
+                    tags = ET.SubElement(question, "tags")
+                    ET.SubElement(ET.SubElement(tags, "tag"), "text").text = f"grading-policy:policy-{index}"
+                    expected_types.append(
+                        "bsconditional" if mode == "conditional-multiple-choice" else
+                        "bsnegativenum" if numerical and scoring["incorrect"] < 0 else
+                        "numerical" if numerical else "multichoice"
+                    )
+                    expected_marks.append(float(scoring["correct"]))
+            with self.subTest(exam=exam, paper=paper):
+                finalized = finalize_generated_grading(root, spec, enforce_counts=True)
+                self.assertEqual(len(finalized), sum(subject["total_questions"] for subject in spec["subjects"]))
+                self.assertEqual([q.get("type") for q in finalized], expected_types)
+                self.assertEqual([float(q.findtext("defaultgrade")) for q in finalized], expected_marks)
+                self.assertTrue(all(q.findtext("penalty") == "0.0000000" for q in finalized))
+
+    def test_engineering_chapter_banks_offer_optional_statement_patterns(self):
+        for exam in ("jee_main", "jee_advanced", "wbjee"):
+            for subject in ("mathematics", "physics", "chemistry"):
+                with self.subTest(exam=exam, subject=subject):
+                    bank = _read_spec(TEMPLATE_ROOT / exam / f"{subject}_chapter_bank.template.yaml")
+                    profile = resolve_adaptive_question_type_profile(bank, QUESTION_TYPES_PATH)
+                    weights = {entry["name"]: weight for entry, weight in profile}
+                    for count in (4, 5, 6):
+                        self.assertEqual(weights[f"statement-based-{count}"], 0.01)
+                    existing = next(name for name in weights if not name.startswith("statement-based-"))
+                    plan = parse_adaptive_question_type_plan(
+                        f'{{"allocations":[{{"type":"{existing}","count":1}}]}}',
+                        profile,
+                        bank["total_questions"],
+                    )
+                    self.assertEqual([entry["name"] for entry, _ in plan], [existing])
+                    plan = parse_adaptive_question_type_plan(
+                        '{"allocations":[{"type":"statement-based-4","count":1},'
+                        '{"type":"statement-based-5","count":1},'
+                        '{"type":"statement-based-6","count":1}]}',
+                        profile,
+                        bank["total_questions"],
+                    )
+                    self.assertEqual({entry["name"] for entry, _ in plan},
+                                     {f"statement-based-{count}" for count in (4, 5, 6)})
+                    if exam in {"jee_advanced", "wbjee"}:
+                        self.assertIn("multiple-correct", weights)
+                        self.assertTrue(any("multiple-choice" in rule["mode"]
+                                            for rule in bank["grading_profiles"]))
+
+    def test_chapter_practice_overlay_rejects_invalid_definitions(self):
+        counts = {"conceptual-mcq": 1}
+        names = {"conceptual-mcq", "statement-based-4"}
+        valid = {
+            "additional_type_weights": {"statement-based-4": 0.01},
+            "weight_source_by_subject": {"Physics": "conceptual-mcq"},
+        }
+        cases = [
+            {},
+            {**valid, "additional_type_weights": {"unknown": 0.01}},
+            {**valid, "additional_type_weights": {"conceptual-mcq": 0.01}},
+            {**valid, "additional_type_weights": {"statement-based-4": 0}},
+            {**valid, "additional_type_weights": {"statement-based-4": 1.0}},
+            {**valid, "additional_type_weights": {"statement-based-4": 0.0000001}},
+            {**valid, "weight_source_by_subject": {"Physics": "unknown"}},
+        ]
+        for practice in cases:
+            with self.subTest(practice=practice), self.assertRaises(TemplateValidationError):
+                _chapter_practice_weights(counts, practice, "Physics", names)
+
+    def test_statement_patterns_have_exact_generation_contracts(self):
+        for name, count in (("statement-based-5", "five"), ("statement-based-6", "six")):
+            with self.subTest(name=name):
+                contract = build_question_type_contract(
+                    {"question_types": {"mode": "exact", "types": [{"type": name, "count": 1}]}},
+                    QUESTION_TYPES_PATH, 1,
+                )
+                self.assertIn(f"exactly {count} statements", contract)
+                self.assertIn("single=true", contract)
+        with self.assertRaisesRegex(ValueError, "Unknown question type"):
+            build_question_type_contract(
+                {"question_types": {"mode": "exact", "types": [
+                    {"type": "statement-based-multi", "count": 1}]}},
+                QUESTION_TYPES_PATH, 1,
+            )
+
+    def test_tagging_prompt_covers_canonical_question_types(self):
+        catalog = _read_spec(QUESTION_TYPES_PATH)
+        expected = {entry["name"] for entry in catalog["question-types"]}
+        prompt = (REPOSITORY_ROOT / "prompts/core/naming_and_tags_rules.md").read_text(encoding="utf-8")
+        documented = set(re.findall(r"^\| `typology:([a-z0-9-]+)` \|", prompt, re.MULTILINE))
+        self.assertEqual(expected, documented)
+        templates = (REPOSITORY_ROOT / "prompts/core/moodle_xml_templates.md").read_text(encoding="utf-8")
+        referenced = set(re.findall(r"typology:([a-z0-9-]+)", templates))
+        self.assertTrue(referenced)
+        self.assertLessEqual(referenced, expected)
+
     def test_jee_main_physics_diagram_allocation(self):
         paper = _read_spec(TEMPLATE_ROOT / "jee_main" / "jee_main.template.yaml")
         for sections in (paper["sections"], paper["instruction_profile"]["sections"]):
             section = next(item for item in sections if item["id"] == "physics_section_a")
             counts = {item["type"]: item["count"] for item in section["question_types"]}
-            self.assertEqual(counts["diagram_image"], 7)
-            self.assertEqual(counts["standard_mcq"], 8)
+            self.assertEqual(counts["diagram-image"], 7)
+            self.assertEqual(counts["conceptual-mcq"] + counts["calculation-mcq"], 8)
             self.assertEqual(sum(counts.values()), 20)
         bank = _read_spec(
             TEMPLATE_ROOT / "jee_main" / "physics_chapter_bank.template.yaml"
@@ -50,8 +179,8 @@ class ExamPaperTemplateTests(unittest.TestCase):
         weights = {
             item["type"]: item["weight"] for item in bank["question_types"]["types"]
         }
-        self.assertAlmostEqual(weights["diagram_image"], 7 / 25)
-        self.assertAlmostEqual(weights["standard_mcq"], 8 / 25)
+        self.assertAlmostEqual(weights["diagram-image"], 7 / 25)
+        self.assertAlmostEqual(weights["conceptual-mcq"] + weights["calculation-mcq"], 8 / 25)
 
     def test_physics_diagram_allocations_across_exams(self):
         cases = {
@@ -84,7 +213,7 @@ class ExamPaperTemplateTests(unittest.TestCase):
                                 allocation["count"]
                                 for section in physics_sections
                                 for allocation in section["question_types"]
-                                if allocation["type"] == "diagram_image"
+                                if allocation["type"] == "diagram-image"
                             ),
                             expected_diagrams,
                         )
@@ -93,7 +222,7 @@ class ExamPaperTemplateTests(unittest.TestCase):
                     item["type"]: item["weight"]
                     for item in bank["question_types"]["types"]
                 }
-                self.assertAlmostEqual(weights["diagram_image"], expected_weight, places=6)
+                self.assertAlmostEqual(weights["diagram-image"], expected_weight, places=6)
 
     def test_instruction_profile_converts_scoring_to_moodle_xml_fields(self):
         profile = {
@@ -116,7 +245,7 @@ class ExamPaperTemplateTests(unittest.TestCase):
 
         self.assertIn(
             "<defaultgrade>4.0000000</defaultgrade>, "
-            "<penalty>0.2500000</penalty>",
+            "<penalty>0.0000000</penalty>",
             xml_instructions,
         )
         self.assertIn(
@@ -128,10 +257,108 @@ class ExamPaperTemplateTests(unittest.TestCase):
             xml_instructions,
         )
         self.assertIn(
-            "absolute incorrect-answer mark divided by the correct-answer mark",
+            "fraction to 100 and every wrong answer fraction to -25.00000",
             xml_instructions,
         )
+        self.assertIn("retry penalty, not a wrong-answer deduction", xml_instructions)
         self.assertNotIn("<defaultgrade>", pdf_instructions)
+
+    def test_custom_moodle_types_are_explicit_in_exam_contracts(self):
+        for exam, paper, xml_type in (
+            ("jee_main", "jee_main.template.yaml", "bsnegativenum"),
+            ("jee_advanced", "paper1.template.yaml", "bsconditional"),
+            ("jee_advanced", "paper2.template.yaml", "bsconditional"),
+        ):
+            profile = _read_spec(TEMPLATE_ROOT / exam / paper)["instruction_profile"]
+            profile["exam"]["name"] = "Another exam"
+            with self.subTest(exam=exam):
+                self.assertIn(xml_type, format_instruction_profile(profile, output_format="xml"))
+            self.assertIn("STRUCTURED EXAM PROFILE", format_instruction_profile(profile, output_format="pdf"))
+
+    def test_wbjee_multiple_response_grading_contract(self):
+        profile = _read_spec(TEMPLATE_ROOT / "wbjee" / "mathematics.template.yaml")["instruction_profile"]
+        profile["exam"]["name"] = "Another exam"
+        instructions = format_instruction_profile(profile, output_format="xml")
+        self.assertIn("divide 100 equally among correct options", instructions)
+        self.assertIn("option fraction to -100", instructions)
+        profile["sections"][2]["scoring"]["correct"] = 4
+        self.assertIn("<defaultgrade>4.0000000</defaultgrade>", format_instruction_profile(profile, output_format="xml"))
+        profile["sections"][2]["scoring"]["partial_rules"] = ["A different rule."]
+        with self.assertRaisesRegex(ValueError, "Unsupported proportional"):
+            format_instruction_profile(profile, output_format="xml")
+
+    def test_chapter_banks_support_explicit_machine_readable_grading(self):
+        neet = _read_spec(TEMPLATE_ROOT / "neet_ug" / "physics_chapter_bank.template.yaml")
+        neet["exam_name"] = "Another exam"
+        self.assertEqual(_validate_chapter_grading_support(neet, "xml")["correct"], 4)
+        for exam in ("jee_main", "jee_advanced", "wbjee"):
+            bank = _read_spec(TEMPLATE_ROOT / exam / "physics_chapter_bank.template.yaml")
+            bank["exam_name"] = "Another exam"
+            with self.subTest(exam=exam):
+                self.assertIsNone(_validate_chapter_grading_support(bank, "xml"))
+            _validate_chapter_grading_support(bank, "pdf")
+        with self.assertRaisesRegex(ValueError, "explicit modes"):
+            _validate_chapter_grading_support(
+                {"grading_profiles": [{"correct": 4, "incorrect": -1, "unanswered": 0}]}, "xml"
+            )
+        with self.assertRaisesRegex(ValueError, "requires explicit grading_profiles"):
+            _validate_chapter_grading_support(
+                {"question_types": {"mode": "adaptive", "types": [{"type": "calculation-mcq", "weight": 1.0}]}},
+                "xml",
+            )
+        self.assertIsNone(_validate_chapter_grading_support(
+            {"grading_profiles": [
+                {"mode": "single-choice", "correct": 4, "incorrect": -1, "unanswered": 0},
+                {"mode": "single-choice", "correct": 2, "incorrect": -0.5, "unanswered": 0},
+            ]}, "xml"
+        ))
+
+    def test_generated_xml_requires_configured_single_choice_grading(self):
+        scoring = {"mode": "single-choice", "correct": 4, "incorrect": -1, "unanswered": 0}
+        question = """<quiz><question type="multichoice"><name><text>Q</text></name>
+          <defaultgrade>4</defaultgrade><penalty>0</penalty><single>true</single>
+          <answer fraction="100"/><answer fraction="-25"/><answer fraction="-25"/>
+        </question></quiz>"""
+        validate_single_choice_xml(ET.fromstring(question), scoring)
+        for invalid in (
+            question.replace('fraction="-25"', 'fraction="0"', 1),
+            question.replace("<penalty>0</penalty>", "<penalty>0.25</penalty>"),
+            question.replace("<single>true</single>", "<single>false</single>"),
+        ):
+            with self.subTest(xml=invalid), self.assertRaises(ValueError):
+                validate_single_choice_xml(ET.fromstring(invalid), scoring)
+        scaled = {**scoring, "correct": 2, "incorrect": -0.5}
+        validate_single_choice_xml(ET.fromstring(question.replace("<defaultgrade>4", "<defaultgrade>2")), scaled)
+        with self.assertRaises(ValueError):
+            validate_single_choice_xml(ET.fromstring(question), scaled)
+
+    def test_scoring_mode_checks_catalog_ids_and_names(self):
+        numerical = {"mode": "numerical", "correct": 4, "incorrect": 0, "unanswered": 0}
+        self.assertEqual(grading_rule(numerical, {"numeric-response-001"})[0], "numerical")
+        for type_key in ("numeric-response-001", "numerical-answer"):
+            with self.subTest(type_key=type_key), self.assertRaisesRegex(ValueError, "do not match"):
+                grading_rule({**numerical, "mode": "single-choice"}, {type_key})
+        with self.assertRaisesRegex(ValueError, "matching"):
+            grading_rule({**numerical, "mode": "single-choice"}, {"match-native-001"})
+
+    def test_current_catalog_distinguishes_calculation_and_numerical_answers(self):
+        for name, description in (
+            ("calculation-mcq", "Moodle multichoice"),
+            ("numerical-answer", "Moodle numerical"),
+        ):
+            contract = build_question_type_contract(
+                {"question_types": {"mode": "exact", "types": [{"type": name, "count": 1}]}},
+                QUESTION_TYPES_PATH,
+                1,
+            )
+            self.assertIn(description, contract)
+        for legacy in ("MCQ_NUM_001", "MCQ_MULTI_CORRECT_001", "numerical", "multiple_correct"):
+            with self.subTest(type=legacy), self.assertRaisesRegex(ValueError, "Unknown question type"):
+                grading_rule({"correct": 4}, {legacy})
+        automatic = build_question_type_contract({}, QUESTION_TYPES_PATH, 1)
+        self.assertIn("conceptual-mcq", automatic)
+        self.assertIn("calculation-mcq", automatic)
+        self.assertNotIn("standard_mcq", automatic)
 
     def test_difficulty_contract_explains_ratios_as_exact_subject_quotas(self):
         spec = {}
@@ -158,6 +385,11 @@ class ExamPaperTemplateTests(unittest.TestCase):
                 output_dir=output_dir,
             )
             self.assertEqual(len(generated), 22)
+            for exam in ("jee_main", "jee_advanced", "wbjee"):
+                for subject in ("mathematics", "physics", "chemistry"):
+                    bank = _read_spec(output_dir / exam / f"{subject}_chapter_bank.template.yaml")
+                    types = {entry["type"] for entry in bank["question_types"]["types"]}
+                    self.assertTrue({f"statement-based-{count}" for count in (4, 5, 6)} <= types)
             self.assertEqual(
                 validate_exam_templates(
                     manifest_path=DEFAULT_MANIFEST_PATH,
@@ -234,9 +466,9 @@ class ExamPaperTemplateTests(unittest.TestCase):
                         }
                         self.assertTrue(
                             {
-                                "diagram_image",
-                                "match_list",
-                                "statement_based_2",
+                                "diagram-image",
+                                "match-list-multichoice",
+                                "statement-based-2",
                             }.issubset(configured_types)
                         )
                     self.assertAlmostEqual(
@@ -245,7 +477,7 @@ class ExamPaperTemplateTests(unittest.TestCase):
                     )
                     build_question_type_contract(
                         spec,
-                        MCQ_TYPES_PATH,
+                        QUESTION_TYPES_PATH,
                         spec["total_questions"],
                     )
                     syllabus_path = (
@@ -304,7 +536,7 @@ class ExamPaperTemplateTests(unittest.TestCase):
                     )
                     build_question_type_contract(
                         spec_data,
-                        MCQ_TYPES_PATH,
+                        QUESTION_TYPES_PATH,
                         total_questions,
                     )
 
