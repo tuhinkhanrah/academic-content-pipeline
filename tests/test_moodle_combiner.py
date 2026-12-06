@@ -189,7 +189,7 @@ class MoodleCombinerTests(unittest.TestCase):
                 output = root / (task + ("-batch" if batch_spec else "-single"))
                 argv = [
                     "pipeline", "agent", task, "--source-root", str(root),
-                    "--top-category", "Bank", "--output-dir", str(output),
+                    "--top-category", "Bank", "--output-dir", str(output), "--repair-invalid-xml",
                 ]
                 argv.extend(["--spec", str(spec if batch_spec else single_spec)] if "paper" in task else ["--input-file", str(source)])
 
@@ -215,8 +215,42 @@ class MoodleCombinerTests(unittest.TestCase):
                     paper_generator.return_value.process_spec.side_effect = write_output
                     batch.return_value.run.side_effect = write_output
                     pipeline_main()
+                    constructor = extractor if task == "extract" else generator if task == "generate-questions" else paper_generator
+                    self.assertTrue(constructor.call_args.kwargs["repair_invalid_xml"])
                     quiz = ET.parse(combined_path(output)).getroot()
                     self.assertEqual(quiz[1].findtext("name/text"), task)
+
+    def test_mirrored_runners_forward_opt_in_repair(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source = root / "source"
+            source.mkdir()
+            (source / "chapter.pdf").write_bytes(b"pdf")
+            (source / "batch.yaml").write_text(
+                "exam_name: Test\ntest_count: 1\npapers: []\n", encoding="utf-8"
+            )
+            for runner, method in ((extraction, "execute_pdf_command"), (questions, "execute_command"), (papers, "execute_command")):
+                output = root / runner.__name__
+                captured = []
+                with self.subTest(runner=runner.__name__), \
+                     contextlib.redirect_stdout(io.StringIO()), \
+                     patch.object(runner, method, side_effect=lambda command, path: captured.append(command) or 0):
+                    self.assertEqual(runner.main([
+                        "--source-root", str(source), "--output-root", str(output),
+                        "--repair-invalid-xml",
+                    ]), 0)
+                    self.assertTrue(captured)
+                    self.assertTrue(all("--repair-invalid-xml" in command for command in captured))
+
+    def test_direct_repair_option_rejects_pdf_output_in_both_cli_forms(self):
+        for task in ("extract", "generate-questions", "generate-paper", "generate-papers"):
+            for syntax in (["agent", task], [task, "--mode", "agent"]):
+                with self.subTest(syntax=syntax), \
+                     contextlib.redirect_stderr(io.StringIO()), \
+                     patch("sys.argv", ["pipeline", *syntax, "--output-format", "pdf", "--repair-invalid-xml"]):
+                    with self.assertRaises(SystemExit) as exc:
+                        pipeline_main()
+                    self.assertEqual(exc.exception.code, 2)
 
     def test_mirrored_runners_rebuild_combined_xml_only_when_requested(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -248,18 +282,23 @@ class MoodleCombinerTests(unittest.TestCase):
                     self.assertEqual(runner.main(args + ["--dry-run"]), 0)
                     self.assertFalse(combined_path(output).exists())
                     self.assertEqual(runner.main(args), 0)
+                    self.assertFalse(combined_path(output).exists())
                     if runner is papers:
-                        self.assertTrue(combined_path(output).exists())
-                    else:
+                        self.assertEqual(runner.main(args + ["--defer-combined-xml"]), 0)
                         self.assertFalse(combined_path(output).exists())
-                        self.assertEqual(runner.main(args + ["--rebuild-combined-xml"]), 0)
+                        with self.assertRaises(SystemExit):
+                            runner.main(args + ["--rebuild-combined-xml", "--defer-combined-xml"])
+                    self.assertEqual(runner.main(args + ["--rebuild-combined-xml"]), 0)
                     quiz = ET.parse(combined_path(output)).getroot()
                     self.assertEqual(len([q for q in quiz if q.get("type") != "category"]), 2)
                     self.assertTrue(combined_path(output / "first").exists())
                     self.assertTrue(combined_path(output / "second").exists())
                     before = combined_path(output).read_bytes()
+                    if runner is papers:
+                        self.assertEqual(runner.main(args + ["--defer-combined-xml"]), 0)
+                        self.assertEqual(combined_path(output).read_bytes(), before)
                     with patch.object(runner, method, return_value=1):
-                        self.assertNotEqual(runner.main(args + ["--force"]), 0)
+                        self.assertNotEqual(runner.main(args + ["--force", "--rebuild-combined-xml"]), 0)
                     self.assertEqual(combined_path(output).read_bytes(), before)
 
     def test_manual_combiner_cli_can_target_output_subtree(self):
@@ -269,17 +308,21 @@ class MoodleCombinerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary_directory:
             output_root = Path(temporary_directory)
             subtree = output_root / "class12"
-            subtree.mkdir()
-            with patch.object(
-                rebuild_combined_moodle_xml, "rebuild_mirrored_combined_xml"
-            ) as rebuild:
+            chapter = subtree / "biology"
+            chapter.mkdir(parents=True)
+            (chapter / "questions.xml").write_text(
+                question_xml("$module$/top/Bank/class12/biology", "Q"), encoding="utf-8"
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(
                     rebuild_combined_moodle_xml.main([
                         "--output-root", str(output_root), "--subtree", "class12"
                     ]),
                     0,
                 )
-            rebuild.assert_called_once_with(subtree)
+            self.assertTrue(combined_path(chapter).exists())
+            self.assertTrue(combined_path(subtree).exists())
+            self.assertFalse(combined_path(output_root).exists())
 
 
 if __name__ == "__main__":

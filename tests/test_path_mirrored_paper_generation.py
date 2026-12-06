@@ -175,6 +175,26 @@ class PathMirroredPaperGenerationTests(unittest.TestCase):
         self.assertIn("--resume", command)
         self.assertNotIn("--force", command)
 
+    def test_command_omits_num_tests_when_using_batch_spec_default(self):
+        command = command_for_spec(
+            Path("paper.yaml"),
+            Path("output"),
+            "agent",
+            model_name=None,
+            languages="english",
+            standards="wbjee",
+            tags="",
+            difficulty_mix="easy:0.2,medium:0.5,hard:0.3",
+            num_tests=None,
+            max_paper_attempts=3,
+            sample_pdf=None,
+            exam_duration_minutes=None,
+            resume=False,
+            force=False,
+        )
+
+        self.assertNotIn("--num-tests", command)
+
     def test_dry_run_previews_batch_without_creating_output_root(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
@@ -202,6 +222,7 @@ class PathMirroredPaperGenerationTests(unittest.TestCase):
 
             self.assertEqual(result, 0)
             self.assertIn("Prepared 1 spec(s)", output.getvalue())
+            self.assertNotIn("--num-tests", output.getvalue())
             self.assertFalse(output_root.exists())
 
     def test_reference_paper_is_forwarded_in_dry_run(self):

@@ -22,6 +22,32 @@ import test_extraction_checkpoints as extraction_tests
 
 
 class MoodleCategoryTests(unittest.TestCase):
+    def test_mirrored_extraction_forwards_opt_in_profile_flags_for_all_modes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "sources"
+            source.mkdir()
+            pdf = source / "paper.pdf"
+            pdf.write_bytes(b"pdf")
+            for mode in ("context", "agent", "batch", "remote"):
+                with self.subTest(mode=mode):
+                    command = run_path_mirrored_extraction.command_for_pdf(
+                        pdf, source, root / "output", mode, "english",
+                        use_grading_profile=True, grading_profile_model="profile-model",
+                        force_grading_profile=True, default_scheme="+1/-1/3",
+                    )
+                    self.assertIn("--use-grading-profile", command)
+                    self.assertIn("--force-grading-profile", command)
+                    self.assertEqual(
+                        command[command.index("--grading-profile-model") + 1], "profile-model",
+                    )
+                    self.assertEqual(command[command.index("--default-scheme") + 1], "+1/-1/3")
+            command = run_path_mirrored_extraction.command_for_pdf(
+                pdf, source, root / "output", "context", "english",
+            )
+            self.assertNotIn("--use-grading-profile", command)
+            self.assertNotIn("--grading-profile-model", command)
+
     def test_paper_category_year_with_optional_top_category(self):
         for exam, slug in (
             ("NEET UG", "neet-ug"),

@@ -145,6 +145,7 @@ def command_for_input(
     disable_ocr_cache: bool = False,
     render_pdf: bool = False,
     generate_pdf: bool = False,
+    review_tutorial: bool = False,
 ) -> List[str]:
     if render_pdf:
         command = [
@@ -201,6 +202,8 @@ def command_for_input(
         command.extend(["--footer-text", footer_text])
     if generate_pdf:
         command.append("--generate-pdf")
+    if review_tutorial:
+        command.append("--review-tutorial")
     if disable_ocr_cache and input_path.suffix.lower() == ".pdf":
         command.append("--disable-ocr-cache")
     if mode == "remote":
@@ -262,6 +265,11 @@ def main(argv: List[str] | None = None) -> int:
         action="store_true",
         help="Re-render existing HTML files to PDFs beside them; do not generate tutorials.",
     )
+    parser.add_argument(
+        "--review-tutorial",
+        action="store_true",
+        help="Run an additional AI review of each generated draft (an extra model request).",
+    )
     parser.add_argument("--disable-ocr-cache", action="store_true", help="Force fresh Mistral OCR for PDF inputs.")
     parser.add_argument("--verbose", action="store_true", help="Print per-file inferred metadata.")
     args = parser.parse_args(argv)
@@ -272,6 +280,8 @@ def main(argv: List[str] | None = None) -> int:
         parser.error("--render-pdf requires --pdf-engine html.")
     if args.render_pdf and args.generate_pdf:
         parser.error("--generate-pdf cannot be combined with --render-pdf.")
+    if args.render_pdf and args.review_tutorial:
+        parser.error("--review-tutorial cannot be combined with --render-pdf.")
     if args.pdf_engine == "tex" and not args.generate_pdf:
         parser.error("--pdf-engine tex requires --generate-pdf; HTML-only generation uses --pdf-engine html.")
 
@@ -328,6 +338,7 @@ def main(argv: List[str] | None = None) -> int:
             disable_ocr_cache=args.disable_ocr_cache,
             render_pdf=args.render_pdf,
             generate_pdf=args.generate_pdf,
+            review_tutorial=args.review_tutorial,
         )
         if args.dry_run:
             print(subprocess.list2cmdline(command))

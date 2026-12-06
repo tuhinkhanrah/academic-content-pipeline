@@ -1,9 +1,10 @@
 # Reasoning Structure & Solutions
 
 ## Complete Solution Requirement
-- Every generated question MUST include a complete, self-contained solution.
+- Every generated question MUST include a complete, self-contained solution. For extracted questions, preserve a supplied solution or provide a derivation only when the answer is supported by the source or can be established reliably.
 - The solution must explain the governing concept, identify the correct result, and show enough reasoning for a Class 11/12 learner to follow it.
 - Do not provide an answer-only response or skip reasoning because the question appears simple.
+- Do not invent an answer or explanation for an extracted question when the source and reliable verification do not establish it; flag that question for review.
 - Use only Class 11/12 (NCERT / Pre-Medical / Pre-Engineering) concepts and methods unless the source explicitly requires otherwise.
 
 ## HARD STOP: Concept-First Explanation

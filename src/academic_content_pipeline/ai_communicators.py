@@ -519,8 +519,17 @@ class AgentSessionBackend(BaseAICommunicator):
         self.turn_counter += 1
 
         system_changed = getattr(self, "active_system_instruction", None) != system_instruction
-        if reset_session or system_changed or (self.turn_counter > 1 and (self.turn_counter - 1) % self.context_reset_interval == 0):
-            logger.info("🔄 Resetting agent turn history for %s to align with the current system prompt...", purpose)
+        reset_due_to_interval = (
+            self.turn_counter > 1
+            and (self.turn_counter - 1) % self.context_reset_interval == 0
+        )
+        if reset_session or system_changed or reset_due_to_interval:
+            logger.info(
+                "🔄 Resetting agent turn history and environment for %s "
+                "to align with the current system prompt...",
+                purpose,
+            )
+            self.close()
             self.last_interaction_id = None
             self.active_system_instruction = system_instruction
 

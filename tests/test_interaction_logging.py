@@ -136,6 +136,31 @@ class InteractionLoggingTests(unittest.TestCase):
         self.assertNotIn("previous_interaction_id", requests[1])
         self.assertEqual(requests[1]["system_instruction"], "new rules")
 
+    def test_agent_reset_deletes_existing_environment_before_new_session(self):
+        deleted = []
+        requests = []
+        interactions = iter([
+            SimpleNamespace(output_text="first", environment_id="env-1", id="turn-1"),
+            SimpleNamespace(output_text="second", environment_id="env-2", id="turn-2"),
+        ])
+        client = SimpleNamespace(
+            interactions=SimpleNamespace(
+                create=lambda **kwargs: requests.append(kwargs) or next(interactions),
+            ),
+            environments=SimpleNamespace(
+                delete=lambda **kwargs: deleted.append(kwargs),
+            ),
+        )
+        backend = AgentSessionBackend(client=client, attempt_limit=1)
+
+        backend.generate("first rules", "first")
+        backend.generate("second rules", "second", reset_session=True)
+
+        self.assertEqual(deleted, [{"id": "env-1", "api_version": "v1alpha"}])
+        self.assertEqual(backend.environment_id, "env-2")
+        self.assertEqual(backend.last_interaction_id, "turn-2")
+        self.assertNotIn("previous_interaction_id", requests[1])
+
     def test_agent_does_not_retry_bad_request(self):
         class InteractionBadRequest(Exception):
             status_code = 400

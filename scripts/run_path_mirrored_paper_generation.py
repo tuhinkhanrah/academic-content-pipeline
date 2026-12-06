@@ -168,7 +168,7 @@ def command_for_spec(
     standards: str | None,
     tags: str,
     difficulty_mix: str,
-    num_tests: int,
+    num_tests: int | None,
     max_paper_attempts: int,
     sample_pdf: Path | None,
     exam_duration_minutes: int | None,
@@ -181,6 +181,7 @@ def command_for_spec(
     top_category: str | None = None,
     source_root: Path | None = None,
     category_year: str | None = None,
+    repair_invalid_xml: bool = False,
 ) -> List[str]:
     """Build the CLI command for one paper spec."""
     command = [
@@ -201,11 +202,11 @@ def command_for_spec(
         tags,
         "--difficulty-mix",
         difficulty_mix,
-        "--num-tests",
-        str(num_tests),
         "--max-paper-attempts",
         str(max_paper_attempts),
     ]
+    if num_tests is not None:
+        command.extend(["--num-tests", str(num_tests)])
     if source_root is not None:
         command.extend(["--source-root", str(source_root)])
     if top_category is not None:
@@ -230,6 +231,8 @@ def command_for_spec(
         command.append("--resume")
     if force:
         command.append("--force")
+    if repair_invalid_xml:
+        command.append("--repair-invalid-xml")
     return command
 
 
@@ -305,8 +308,8 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument(
         "--num-tests",
         type=int,
-        default=1,
-        help="Number of test sets per spec (default: 1).",
+        default=None,
+        help="Override the test-set count in each batch spec.",
     )
     parser.add_argument(
         "--max-paper-attempts",
@@ -335,12 +338,24 @@ def main(argv: List[str] | None = None) -> int:
         default=1,
         help="Maximum concurrent spec runs; defaults to 1 to limit API load.",
     )
+    combined_options = parser.add_mutually_exclusive_group()
+    combined_options.add_argument(
+        "--rebuild-combined-xml",
+        action="store_true",
+        help="Rebuild hierarchical combined Moodle XML after successful generation.",
+    )
+    combined_options.add_argument(
+        "--defer-combined-xml",
+        action="store_true",
+        help="Skip rebuilding combined Moodle XML (the default).",
+    )
     parser.add_argument(
         "--resume",
         action="store_true",
         help="Resume an existing checkpoint, or start a new run if none exists.",
     )
     parser.add_argument("--force", action="store_true", help="Start a fresh run in an existing output directory.")
+    parser.add_argument("--repair-invalid-xml", action="store_true", help="Attempt AI syntax repair of malformed XML.")
     parser.add_argument("--dry-run", action="store_true", help="Print commands without running them.")
     args = parser.parse_args(argv)
     if args.sample_pdf is not None:
@@ -348,7 +363,7 @@ def main(argv: List[str] | None = None) -> int:
 
     if args.resume and args.force:
         parser.error("--resume and --force cannot be combined.")
-    if args.num_tests < 1:
+    if args.num_tests is not None and args.num_tests < 1:
         parser.error("--num-tests must be at least 1.")
     if args.max_paper_attempts < 1:
         parser.error("--max-paper-attempts must be at least 1.")
@@ -419,6 +434,7 @@ def main(argv: List[str] | None = None) -> int:
             top_category=args.top_category,
             source_root=spec_root,
             category_year=args.year,
+            repair_invalid_xml=args.repair_invalid_xml,
         )
         if args.dry_run:
             print(subprocess.list2cmdline(command))
@@ -445,7 +461,7 @@ def main(argv: List[str] | None = None) -> int:
                 failures += 1
 
     print(f"Processed {len(jobs) - failures} spec(s); failed {failures} spec(s).")
-    if not failures:
+    if not failures and args.rebuild_combined_xml:
         rebuild_mirrored_combined_xml(output_root)
     return 1 if failures else 0
 

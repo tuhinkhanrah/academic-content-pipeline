@@ -28,14 +28,14 @@ def load_yaml(path: Path):
 
 def load_syllabus(path: Path) -> dict:
     data = load_yaml(path)
-    required = {"schema_version", "document_type", "id", "title", "order", "placeholder", "topics"}
-    if not isinstance(data, dict) or set(data) - (required | {"exclusions"}) or not required <= set(data):
-        raise ValueError(f"Syllabus must contain {sorted(required)} and optional exclusions: {path}")
+    required = {"schema_version", "document_type", "id", "title", "placeholder", "topics"}
+    if not isinstance(data, dict) or set(data) - (required | {"order", "exclusions"}) or not required <= set(data):
+        raise ValueError(f"Syllabus must contain {sorted(required)} and optional order and exclusions: {path}")
     if (type(data["schema_version"]) is not int or data["schema_version"] != 1
             or data["document_type"] != "chapter-syllabus"
             or not isinstance(data["id"], str) or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", data["id"])
             or not isinstance(data["title"], str) or not data["title"].strip()
-            or type(data["order"]) is not int or data["order"] < 1
+            or ("order" in data and (type(data["order"]) is not int or data["order"] < 1))
             or type(data["placeholder"]) is not bool
             or not isinstance(data["topics"], list)
             or (not data["topics"] and not data["placeholder"])):
@@ -86,6 +86,10 @@ def load_chapter_text(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
+def question_output_stem(stem: str, output_format: str) -> str:
+    return f"{stem}_questions" if output_format.lower() == "pdf" else stem
+
+
 def chapter_metadata(path: Path, text: str) -> dict:
     syllabus = load_syllabus(path) if path.suffix.lower() in {".yaml", ".yml"} else None
     headings = re.findall(r"^#[ \t]+(.+?)[ \t]*#*[ \t]*$", text, re.MULTILINE)
@@ -98,7 +102,7 @@ def chapter_metadata(path: Path, text: str) -> dict:
     return {
         "id": syllabus["id"] if syllabus else path.stem,
         "title": syllabus["title"] if syllabus else (headings[0] if headings else None),
-        "order": syllabus["order"] if syllabus else (int(number.group(1)) if number else None),
+        "order": syllabus.get("order") if syllabus else (int(number.group(1)) if number else None),
         "placeholder": syllabus["placeholder"] if syllabus else False,
         "format": "yaml" if syllabus else path.suffix.lower().lstrip("."),
         "source_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),

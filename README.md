@@ -77,9 +77,11 @@ new OCR call. The first top-level heading after a standalone chapter/unit-number
 label is the title candidate; later OCR-promoted example/summary headings are
 not competing titles. Missing headings and inferred title accuracy need review. The numeric
 NCERT filename suffix supplies a sorting weight (e.g. 101 before 201), not a
-claim about printed chapter numbering. YAML supplies explicit titles/order.
+claim about printed chapter numbering. YAML supplies explicit titles and may
+supply an order; a missing order is reported unless a subject manifest provides it.
 When a subject has a `chapter-order.yaml`, the index requires every chapter ID
-exactly once and uses that sequence instead of inferred filename weights. It
+exactly once and uses that sequence instead of individual YAML order values or
+inferred filename weights. It
 records the order file's relative path and SHA-256; rebuild the index and
 proposals after editing the ordering.
 
@@ -236,6 +238,13 @@ python -m academic_content_pipeline.unified_pipeline agent extract \
 
 Specify exactly one input source: `--input-file` or `--input-dir`.
 
+For an exam-specific output repository, keep the same source root and preserve
+the `previous-year-question-bank/<exam>` path inside the output root. For
+example, use `--input-dir ../question-papers-vault/previous-year-question-bank/jee-main`
+with `--output-dir ../jee-main-question-papers-moodle/previous-year-question-bank/jee-main`.
+Repository names do not change the Moodle category or paper identity. Existing
+NEET outputs can remain in their current repository until a separate migration.
+
 | Option | Purpose | Default |
 |---|---|---|
 | `--input-file PATH` | Extract one PDF. | None |
@@ -247,7 +256,20 @@ Specify exactly one input source: `--input-file` or `--input-dir`.
 | `--instruction-page-model-name NAME` | Gemini model used to classify the instruction page; defaults to `--model-name`. | `--model-name` |
 | `--resume` | Resume from validated per-batch checkpoints. | False |
 | `--verify-online` | Verify extracted answers online. | False |
-| `--grading-profile PATH` | Apply a reviewed, PDF-specific section mapping and answer key to XML extraction. Requires `--input-file`. | None |
+| `--grading-profile PATH` | Apply PDF-specific structured scoring, with either a reviewed key or explicitly unreviewed answers. Requires `--input-file`. | None |
+| `--use-grading-profile` | Generate/reuse a Markdown marking profile and propose unreviewed XML grading from its scoped rules. | False |
+| `--grading-profile-model NAME` | Independent model used only to analyze the full OCR for marking schemes. | `gemini-3.5-flash-lite` |
+| `--force-grading-profile` | Regenerate marking-scheme Markdown; requires `--use-grading-profile`. | False |
+| `--default-scheme TEXT` | Fallback if the whole paper contains no scheme. | `correct +1, incorrect 0, unanswered 0` |
+| `--repair-invalid-xml` | Attempt AI syntax repair for malformed extraction responses. | False |
+
+Invalid extraction XML automatically triggers a fresh extraction of only the
+affected page batch, up to three validation attempts per batch per run. Retries
+include the original page input, images, and validation error; they do not
+require `--repair-invalid-xml`. Failed responses are retained under the batch
+checkpoint's `.failed` directory. If all attempts fail, extraction stops while
+preserving completed batches for `--resume`. These validation attempts are
+separate from API-error `--retry-limit`.
 
 #### Reviewed historical-paper grading
 
@@ -282,6 +304,16 @@ sections:
     unanswered: 0
     partial: true
     partial-per-correct: 1
+  exact:
+    mode: exact-multiple-choice
+    correct: 4
+    incorrect: -2
+    unanswered: 0
+  bonus:
+    mode: bonus-all
+    correct: 4
+    incorrect: 4
+    unanswered: 4
 questions:
   "1":
     section: category-1
@@ -297,10 +329,19 @@ questions:
   "4":
     section: conditional
     correct-options: [2, 4]
+  "5":
+    section: exact
+    accepted-sets: [[1], [1, 3]]
+  "6":
+    section: bonus
 ```
 
-Obtain the digest with `sha256sum paper.pdf`. Use the source question number
-as a quoted, unique key and list correct option positions starting at 1 in
+Obtain the digest with `sha256sum paper.pdf`. Each reviewed question key must
+be a quoted, unique source identity; use subject-qualified keys such as
+`physics:5` and `chemistry:5` when numbering restarts. The extractor emits the
+matching Moodle tag `source-question:physics:5`; Moodle's `idnumber` is not
+required. Existing checkpoints with only `idnumber` remain supported if their
+grading-contract version matches. List correct option positions starting at 1 in
 source order. For numerical questions provide the reviewed values and
 tolerances; extracted values must match. This example is illustrative, not a
 historical paper's key. Include exactly the questions in the requested page
@@ -310,25 +351,79 @@ to the checkpoint. A changed profile or prompt requires a fresh extraction. Revi
 explanations and numerical tolerances before importing: grading validation
 does not verify OCR or the supplied key.
 
+The pipeline assigns `grading-policy:policy-N` tags from the section names in
+sorted order, sends the exact tag-to-section mapping and scoring rules to AI,
+and verifies the selected tag against the reviewed question's section. Policy
+numbers are local to the profile, not globally stable; adding or renaming a
+section may change them. Unknown, conflicting or duplicate tags fail
+validation. Old `idnumber`-based responses without a policy tag retain
+backward-compatible routing; new tag-based responses require the policy tag.
+
+If reviewed answers are not available, use a policy-only profile instead:
+
+```yaml
+source-sha256: "REPLACE_WITH_LOWERCASE_SHA256_OF_THE_PDF"
+answer-key: unreviewed
+sections:
+  mathematics-section-2:
+    mode: conditional-multiple-choice
+    correct: 4
+    incorrect: -1
+    unanswered: 0
+    partial: true
+    partial-per-correct: 1
+```
+
+In this mode AI emits a policy tag and proposed answer fractions or numerical
+values. The pipeline applies the mapped scoring and question type, but keeps
+every question tagged `review:required`. Neither policy assignments nor answer
+keys are verified, and ambiguous or unsupported cases fail instead of being
+silently approximated. No source identity or `idnumber` is needed for routing;
+the profile is still bound to the source PDF hash. Review the marking scheme,
+section assignments, transcription, and answers before graded use. Alternatively,
+`--use-grading-profile` can propose unreviewed routing from the generated Markdown,
+without a structured profile; see the Markdown workflow below.
+
 The profile supports native single-choice, numerical without deductions, and
 proportional multiple-choice with zero if any wrong option is selected.
 Negative numerical answers use `bsnegativenum`; conditional multiple-response
-answers use `bsconditional`. Install the corresponding Moodle question-type
+and exact-set multiple-response answers use `bsconditional` (version 0.2.0 or
+newer for exact-set scoring). Install the corresponding Moodle question-type
 plugins from the `bosonance-moodle-plugins` repository (`qtype/`)
 before importing those XML types. They target Moodle 5.3.1 and are alpha;
-test on an isolated site before production use. Qbank preview/import also
-requires `local_bosonanceqbank` 1.3.8 or newer. The conditional type supports the
+test on an isolated site before production use. Qbank preview/import requires
+`local_bosonanceqbank` 1.3.8 or newer, or 1.3.10 or newer for exact-set
+scoring. Native Moodle import does not protect against an older plugin silently
+ignoring the `exactonly` field; check the installed version first. The conditional type supports the
 specific rule expressed by `partial-per-correct`: full marks for all correct
 and no wrong selections, that many marks per selected correct option for a
 proper subset, and `incorrect` if any wrong option is selected. Other
-conditional rules are rejected. Moodle fractions have finite precision and
+conditional rules are rejected.
+Exact-set scoring gives the configured incorrect mark for any nonempty
+selection other than the complete correct set. For multiple alternative exact
+sets, use `accepted-sets` instead of `correct-options`, with each set sorted
+in ascending 1-based source option order. This requires `bsconditional` 0.3.0
+or newer and `local_bosonanceqbank` 1.3.11 or newer for its version guard.
+Each listed set earns full marks; all other nonempty selections earn the
+incorrect mark. Alternative sets with partial-credit rules remain unsupported.
+For a source-verified award of equal positive marks for every response,
+including blank, use `bonus-all` with explicitly equal `correct`, `incorrect`
+and `unanswered` marks. The question entry contains only its section. Numerical
+and single- or multi-choice inputs become `bsbonusnum` and `bsbonuschoice`,
+respectively; install the corresponding plugin and `local_bosonanceqbank`
+1.3.11 or newer. These types award marks only when a quiz attempt is finished,
+not to users who never start one. Explain the bonus in general feedback.
+Moodle fractions have finite precision and
 XML import accepts only its standard answer fractions; unsupported ratios are
 rejected and some representable thirds are approximate. Use deferred feedback
 and keep each quiz slot mark equal to its question's `defaultgrade`. Changing
 the slot mark later can rescale existing attempts. Cross-course restore from a
 separate question bank with embedded files has not been validated; test the
-intended backup and restore workflow separately. Without a profile, extraction
-remains available but its grading is unverified.
+intended backup and restore workflow separately. Without a reviewed
+machine-readable profile, extraction remains available but every final XML
+question receives `review:required`: both grading and answer keys are unverified.
+The generated Markdown profile and its AI-derived grading proposals are not a
+reviewed contract.
 
 NCERT Exemplar extraction currently emits native multi-response and matching
 questions, which do not enforce all-or-nothing grading. The separately
@@ -365,6 +460,7 @@ Specify exactly one source: `--input-file` or `--input-dir`.
 | `--difficulty-mix MIX` | Comma-separated difficulty ratios. | `easy:0.2,medium:0.5,hard:0.3` |
 | `--exam-duration-minutes MINUTES` | Exam duration for PDF output. | None |
 | `--translate-to LANGUAGES` | After generation, create English-master bilingual artifacts for comma-separated non-English languages. | None |
+| `--repair-invalid-xml` | Attempt AI syntax repair for malformed generation responses. | False |
 
 ### `generate-paper` / `generate-papers`
 
@@ -385,6 +481,7 @@ python -m academic_content_pipeline.unified_pipeline agent generate-paper \
 | `--num-tests COUNT` | Desired total number of test sets. | Spec default or None |
 | `--resume` | Resume a compatible batch checkpoint; creates a new run when no checkpoint exists. | False |
 | `--max-paper-attempts COUNT` | Maximum new generation attempts for each unfinished paper per invocation. | `3` |
+| `--repair-invalid-xml` | Attempt AI syntax repair for malformed paper responses. | False |
 | `--difficulty-mix MIX` | Comma-separated difficulty ratios. | `easy:0.2,medium:0.5,hard:0.3` |
 | `--exam-duration-minutes MINUTES` | Exam duration for PDF output. | None |
 | `--reference-paper [PAPER_ID=]PATH` | Add a PDF or OCR Markdown reference; repeat for paper-specific batch references. Mutually exclusive with `--sample-pdf` and `--no-reference-paper`. | None |
@@ -395,6 +492,18 @@ python -m academic_content_pipeline.unified_pipeline agent generate-paper \
 
 `--reference-paper` may be unkeyed for every paper or keyed as `paper1=path/to/file.pdf`. Keyed references cannot be combined with unkeyed references. `--num-tests` is the desired total test-set count; increasing it while resuming appends test sets. `--force` cannot be combined with `--resume`.
 
+For XML extraction, question generation and paper generation, `--repair-invalid-xml`
+is opt-in. It sends the malformed response and parser error to the configured AI
+backend for one syntax-only repair per invalid response before the existing retry
+or failure path. Normal validation still applies; already parseable questions and
+the number of question tags must be preserved. Original and repair responses are
+retained in a `.failed` directory. Extraction repairs only the affected page
+batch; paper batches repair only the affected generation group. The flag may be
+enabled when resuming an existing checkpoint. It is not supported for PDF output.
+AI repair adds calls and token costs and cannot guarantee content is unchanged;
+review questions and answers before import. This is separate from offline
+checkpoint maintenance.
+
 Checkpointed batch-paper generation requires `--output-format xml`. Supported `uniqueness_scope` values are `all_papers`, `paper_type`, `test_set`, and `none`.
 When using the path-mirrored paper-generation runner, template IDs such as `neet_ug`, `jee_main`, and `jee_advanced` are written under the canonical output folders `neet-ug`, `jee-main`, and `jee-advanced`. Nested spec folders remain unchanged.
 
@@ -402,11 +511,63 @@ When using the path-mirrored paper-generation runner, template IDs such as `neet
 
 Generate or re-render an exam-oriented tutorial.
 
+Tutorial generation uses a shared teaching contract plus a versioned profile for
+WBJEE, JEE Main, JEE Advanced or NEET UG. Other standards use general guidance.
+Profiles describe teaching depth and easy/medium/hard practice relative to each
+exam, not an authoritative current-year exam
+specification; verify the target year's official syllabus and bulletin. A
+chapter YAML is an outline, not an independently verified factual reference;
+`placeholder: true` sources are explicitly warned about and require review.
+Title-only YAML sources cannot generate tutorials.
+
+The teaching contract requests more detailed concept explanations, coverage of
+every syllabus item, at least six worked examples and fifteen practice questions
+per language, scaling up for chapter breadth.
+Longer outputs can increase model usage and may exceed a model's response limit;
+review failures and truncated drafts rather than treating them as complete.
+For YAML-based HTML tutorials, generation checks marked concept and question
+coverage for each item, example/question counts, nonempty answers and solutions,
+and matching block IDs and coverage across requested languages. Invalid output
+fails before rendering; the prompt snapshot and rejected response are retained
+under the chapter's `.tmp` directory for diagnosis.
+Generated HTML from any source also rejects translated script inside MathJax
+expressions; keep multilingual labels in HTML outside math delimiters. The error
+lists the offending expressions and their approximate source lines; the saved
+response can be inspected without repeating the generation request.
+Before failing, the HTML generator makes one formatting-only repair request:
+it preserves the document structure and scientific content while moving
+translated labels outside MathJax. It retains the original draft and repaired
+response for diagnosis.
+The checks map each YAML subtopic as written; separate compound concepts into
+reviewed subtopics for more granular checks. Compound subtopics still require
+manual concept-by-concept coverage review.
+These structural checks do **not** establish factual correctness, meaningful
+coverage, translation equivalence or print quality. Independently review the
+syllabus and the tutorial's facts, calculations, answers, translations,
+diagrams, and browser/PDF rendering before publication. TeX and PDF/Markdown
+source tutorials receive the teaching guidance but not the YAML HTML coverage audit.
+
+Use `--review-tutorial` for a separate AI review of the generated draft against
+the source and exam profile, including correctness, level, meaningful coverage and translation. This
+adds one model request per tutorial. The draft, review prompt, raw response and
+JSON findings (including draft and source hashes) are retained under
+`.tmp/reviews`. Findings are reported as warnings and the draft is still
+rendered; investigate and correct them before publication. A review failure or
+invalid review response stops generation. An empty findings list is not proof
+of correctness or human approval. The review does not modify the tutorial.
+It uses the configured backend in a fresh request, not an independently
+verified reference source.
+
+Existing tutorials are skipped by the mirrored runner based on their filenames,
+even when the syllabus or prompts have changed. Source sidecars and the offline
+index track source hashes, not prompt/profile versions or expert approval. Review
+existing artifacts and use `--force` only when intentionally replacing them.
+
 ```bash
 python -m academic_content_pipeline.unified_pipeline agent generate-tutorial \
   --input-file ../chapters/kinematics.md \
   --output-dir output/tutorials \
-  --generate-pdf \
+  --generate-pdf --review-tutorial \
   --pdf-engine html
 ```
 
@@ -417,9 +578,10 @@ python -m academic_content_pipeline.unified_pipeline agent generate-tutorial \
 | `--page-range START END` | Limit chapter PDF processing to an inclusive 1-based page range. | All pages |
 | `--title TEXT` | Set the tutorial title. | None |
 | `--generate-pdf` | Render the generated tutorial to PDF. | False |
+| `--review-tutorial` | Run an additional AI review of the generated draft. | False |
 | `--render-pdf` | Render existing HTML input to PDF beside the HTML; do not run AI generation. | False |
 
-`--render-pdf` requires `--pdf-engine html`, exactly one HTML input source, and cannot be combined with `--generate-pdf`.
+`--render-pdf` requires `--pdf-engine html`, exactly one HTML input source, and cannot be combined with `--generate-pdf` or `--review-tutorial`.
 
 ### `translate-artifacts`
 
@@ -539,6 +701,87 @@ This uses the reorganized vault path as the output layout. Existing XMLs without
 checkpoints cannot be resumed; checkpoints must match the requested category and
 other resume settings.
 
+#### Optional marking-scheme prompt context
+
+```bash
+python scripts/run_path_mirrored_extraction.py \
+  --source-root ../question-papers-vault \
+  --subtree previous-year-question-bank/wbjee/2014 \
+  --output-root ../question-papers-vault-moodle \
+  --mode context \
+  --use-grading-profile \
+  --grading-profile-model gemini-3.5-flash-lite \
+  --default-scheme "correct +1, incorrect -1/3, unanswered 0"
+```
+
+The fallback above is illustrative; choose it explicitly for your papers.
+These four grading options are also accepted by the unified `extract` CLI.
+With the feature disabled, existing extraction behavior is unchanged and no
+grading-profile analysis is requested. When enabled:
+
+1. Look for `<paper>/grading-profile.md` and its `grading-profile.meta.json`
+   sidecar alongside its OCR folders.
+2. Reuse it if the sidecar's PDF and OCR hashes match, without calling the
+   analysis model. Legacy profiles with hashes in Markdown are migrated on reuse.
+3. If missing, use the existing full-paper OCR Markdown, or run full-paper OCR
+   first when that Markdown is absent. Generate one profile before extracting
+   questions, even if extraction is restricted to a page range.
+4. Include only scoped marking rules in each question-extraction prompt, in
+   context, agent, remote, or batch mode. Hashes, review state, and other audit
+   metadata are not sent to the model. For XML without a structured profile,
+   ask the model for policy and scoring tags and apply supported proposals.
+
+The analysis model is independent of `--model-name`; there is no separate
+post-extraction answer-grading AI call. Invalid generation stops the paper;
+raw responses are retained. If the paper has no scheme, the generic fallback
+is `correct +1, incorrect 0, unanswered 0`; override it with `--default-scheme`.
+This is a configurable fallback, not an official exam rule.
+Unknown scopes remain flagged for review, not silently defaulted.
+
+`--force` reruns extraction but reuses a matching profile.
+`--force-grading-profile` regenerates only the profile; if extracted output
+already exists, also supply `--force` to rerun extraction with the new profile.
+It cannot be combined with `--resume` or `--replace-pages`.
+Stale profiles require explicit regeneration. Profile content is fingerprinted
+in extraction checkpoints; adding, removing, or editing the profile prevents
+resuming incompatible batches. The Markdown-routing contract is also versioned,
+so older checkpoints cannot silently resume under the new routing. Previously extracted XML without this feature
+requires `--force` (or a new output directory), not automatic reuse.
+
+This Markdown contains marking schemes, **not an answer key**. For XML extraction
+without `--grading-profile`, AI proposes `grading-policy:policy-N`, where N is
+the numbered Markdown scheme, plus `grading-mode:MODE`, `grading-correct:NUMBER`,
+`grading-incorrect:NUMBER`, and `grading-unanswered:NUMBER`. Conditional
+multiple-choice also requires `grading-partial-per-correct:NUMBER`. The pipeline
+checks the proposals and answer format and sets the Moodle type and grading;
+no `idnumber` or YAML is required. All results remain `review:required`.
+Missing, conflicting, unsourced, invalid, and unsupported proposals retain the
+original question and get `grading:unsupported` and a warning. The temporary
+`grading-mode` and scoring tags are removed from final XML even when routing is
+unsupported; policy, review, and other tags remain. Existing XML is not changed
+automatically; use `--force` to re-extract it with this behavior.
+
+Markdown routing is deliberately limited: conditional partial credit currently
+recognizes the stated four-option JEE rule only, and proportional partial
+credit, alternative keys and matrix rules are flagged for separate review.
+Bonus proposals must explicitly include blank responses and provide valid
+nominal answer metadata. Other wordings may also be flagged even if Moodle can
+represent them. These checks do **not** prove that AI selected the correct
+scope, interpreted the rule correctly, captured every exception, or supplied
+the correct answer. Review all of these against the official paper and key
+before graded use. A supplied structured `--grading-profile` takes precedence;
+use its reviewed-key form when verified routing is needed.
+
+The profile-analysis prompt asks for explicitly sourced question-specific
+exceptions, including marks-to-all and alternative answers, separately from
+section rules. The extraction prompt requires uncertain and unsupported rules
+to be flagged. These instructions do not guarantee
+that OCR, AI, or a provided key is correct; verify the final official key and
+actual Moodle grading. Existing cached Markdown profiles are reused when their
+source hashes match, so prompt changes alone do not regenerate them. Use
+`--force-grading-profile` and, when output already exists, `--force` to
+regenerate and re-extract after reviewing the source.
+
 | Option | Purpose | Default |
 |---|---|---|
 | `--source-root PATH` | Required root containing source PDFs. | None |
@@ -554,8 +797,13 @@ other resume settings.
 | `--parallel-workers COUNT` | Maximum PDFs processed concurrently. | `1` |
 | `--bucket-name NAME` | GCS bucket for remote mode. | `GCS_BUCKET_NAME` |
 | `--instruction-file PATH` | Optional extraction instruction file. | None |
+| `--use-grading-profile` | Enable marking-profile generation/reuse and unreviewed Markdown-driven XML routing. | False |
+| `--grading-profile-model NAME` | Independent grading-profile analysis model. | `gemini-3.5-flash-lite` |
+| `--force-grading-profile` | Force profile regeneration, independently of extraction's `--force`. | False |
+| `--default-scheme TEXT` | Fallback only when the entire paper has no scheme. | `correct +1, incorrect 0, unanswered 0` |
 | `--dry-run` | Print commands without executing extraction. | False |
 | `--force` | Re-run extraction when target XML exists. | False |
+| `--repair-invalid-xml` | Attempt AI syntax repair of malformed responses. | False |
 | `--resume` | Resume per-PDF batch checkpoints. | False |
 | `--repair` | Rebuild completed XML and checkpoints offline from saved responses. | False |
 | `--repair-backup-root PATH` | Required new separate directory for pre-repair backups. | None |
@@ -596,7 +844,68 @@ Redirect stdout and stderr to a file if a persistent log is needed.
 | `--dry-run` | Print planned OCR work. | False |
 | `--verbose` | Print additional output details. | False |
 
+### Standalone OCR grading proposals
+
+After OCR-only extraction, generate a marking-only proposal for each PDF:
+
+```bash
+python scripts/run_path_mirrored_grading_profiles.py \
+  --source-root ../question-papers-vault \
+  --ocr-root ../ocr-output \
+  --default-scheme "correct +4, incorrect -1, unanswered 0"
+```
+
+Set `GEMINI_API_KEY` for generation and override the default scheme if needed; the example marks are
+illustrative, not a universal or official rule. The script reads each mirrored
+`<paper>/markdown/<paper>.md` and saves `grading-response.txt`,
+`grading-profile.md`, and `grading-profile.meta.json` alongside `markdown/`
+and `ocr/`. The Markdown contains scoped rules and evidence; the JSON sidecar
+contains source hashes and generation/review metadata. `--model-name` selects
+the Gemini model (default `gemini-3.5-flash-lite`); `--force` regenerates existing
+grading outputs. `--dry-run` lists the planned profile outputs without generating
+them. Matching profiles are reused without an AI call. Processing
+reports per-paper failures (including missing OCR, stale profiles without
+`--force`, or exhausted invalid-response retries) and continues with the remaining
+PDFs. It returns a nonzero exit status if any paper failed.
+This runner prepares all profiles before extraction using the same shared
+generation/reuse implementation as the extraction pipeline.
+Without `--default-scheme`, the fallback is `correct +1, incorrect 0, unanswered 0`.
+An invalid response is retried up to three times with the validation error and
+OCR text (four total attempts), adding AI requests. If all attempts are invalid,
+the final response is saved for inspection and any previous profile remains
+unchanged. Extraction also uses these retries, but will not extract questions
+from a paper whose profile generation failed. Literal backslashes in
+JSON strings (for example, LaTeX in OCR evidence) are escaped before parsing;
+the metadata sidecar records whether this repair was needed.
+Set `--ocr-root` to the mirrored root corresponding to `--source-root`, not to
+an individual paper's output folder.
+
+The AI proposes one rule per distinct subject/section/question-range scope,
+with up to five short, source-verified evidence excerpts per rule. It must not
+copy whole instruction blocks or neighboring categories; oversized citations
+are rejected and retried. It does not produce one entry per question or any
+answer key.
+If it reports that the paper has no marking scheme, the specified default is
+applied once to the whole paper. Ambiguous scopes remain `unknown` and are
+reported as a warning. Profiles are marked **unreviewed** in their metadata
+sidecar: verify the identified subjects, ranges, sections, OCR, rules and
+assumptions. This script uses OCR text only and does not verify whether
+the OCR omitted instructions. Enable `--use-grading-profile` during extraction
+to include its scoped marking rules in each question-extraction prompt (adding
+input tokens per request). It is not accepted by the separate reviewed answer-key
+`--grading-profile` option and is not integrated into generation.
+
 ### Chapter question generation
+
+Chapter questions use the same exam-level profiles as tutorials, with difficulty
+relative to the selected exam; the chapter syllabus and the structured spec's
+question formats, counts and grading remain authoritative. The `--standards`
+value selects the profile, or the spec's exam name is used when the standard is
+general. Conflicting recognized standards and spec exam names are rejected.
+These are prompt guidelines, not validated difficulty measurements. Pilot and
+review the generated questions and solutions against the target year's syllabus.
+Existing output and completed checkpoints are not automatically regenerated
+when profiles change.
 
 ```bash
 python scripts/run_path_mirrored_question_generation.py \
@@ -609,15 +918,32 @@ python scripts/run_path_mirrored_question_generation.py \
 
 For the competitive-exam chapter bank, keep `--source-root ../competitive-exams-chapters`
 fixed, even with `--subtree`, and use `--top-category chapterwise-question-bank`.
-For chapter-code inputs such as `kebo101.pdf`, the wrapper keeps XML in the
-dedicated chapter directory and reuses a matching OCR cache in that directory's
-`ocr/cache/`.
+For every chapter input, including syllabus YAML and chapter-code PDFs, the
+wrapper writes question files and checkpoints in the same dedicated chapter
+directory as tutorials. For example, `wbjee/class11/chemistry/bonding.yaml`
+uses `wbjee/class11/chemistry/bonding/` under the output root. A matching OCR
+cache is reused from that directory's `ocr/cache/`.
+
+Older question files and checkpoints in the subject directory are not moved:
+matching outputs are reused there, and incomplete checkpoints resume there.
+If matching outputs exist in both locations, generation stops for review.
+`--force` refuses the older layout; first review and migrate its files or use
+a separate output root. The chapter index still reads either layout and flags
+duplicate artifacts as ambiguous. If migrating manually, preserve the
+checkpoint, its XML files and source sidecars together, including any pending
+question-type chunks; validate their hashes and categories. Rebuild indexes and
+review proposals after moving artifacts, since recorded paths and hashes are bound.
+
+Question PDFs use a `_questions.pdf` suffix to avoid overwriting tutorial PDFs.
+An older PDF in a chapter directory whose identity cannot be distinguished
+from a question PDF requires review before PDF question generation.
 There is no `--resume` flag: matching outputs are reused by default. Adaptive
 checkpoints embed the spec used to create them and record each completed XML's
 category and SHA-256. On reuse, the embedded spec takes precedence over a
 changed or explicitly supplied spec, so an interrupted run continues with its
 original allocation rules. `--force` regenerates using the currently selected
-spec when one is available; if not, it falls back to the embedded spec.
+spec when one is available; if not, it falls back to the embedded spec (subject
+to the older-layout restriction above).
 Language settings and saved output integrity must still match for reuse.
 Completed legacy checkpoints without an embedded spec can still be skipped
 when their saved files, categories, checksums and question counts validate;
@@ -694,6 +1020,7 @@ and other non-Moodle assets are not changed.
 | `--footer-text TEXT` | Repeating HTML PDF footer. | Empty |
 | `--dry-run` | Print commands without executing. | False |
 | `--force` | Generate even when matching output exists. | False |
+| `--repair-invalid-xml` | Attempt AI syntax repair of malformed responses; XML output only. | False |
 | `--rebuild-combined-xml` | Rebuild hierarchical combined Moodle XML after successful generation. | False |
 | `--disable-ocr-cache` | Force fresh Mistral OCR. | False |
 | `--verbose` | Print per-file metadata and effective spec/checkpoint path. | False |
@@ -737,6 +1064,25 @@ to select a single spec. The two options cannot be combined. If `--spec-root`
 is omitted with `--spec`, the spec's parent becomes the root, so its output is
 written directly under `--output-root` rather than an exam subfolder.
 
+To keep generated outputs in an exam-specific repository, select only that exam
+and change the output root. For assessment-course imports also set the required
+top category:
+
+```bash
+python scripts/run_path_mirrored_paper_generation.py \
+  --spec-root src/academic_content_pipeline/resources/spec_templates \
+  --subtree jee_advanced \
+  --output-root ../jee-advanced-practice-papers-moodle \
+  --top-category full-length-mock-papers \
+  --mode agent --languages english --year 2027 --num-tests 4 --dry-run
+```
+
+JEE Advanced outputs `paper1` and `paper2`; JEE Main outputs `paper1`; WBJEE
+outputs `mathematics` and `physics_chemistry`. Each is a separate paper when
+limiting an assessment inventory. NEET uses `full_paper`. Keep reviewed,
+hash-bound generation timestamps separately for recent-mock selection: neither
+the target year, test number nor file modification time proves generation time.
+
 With the bundled spec root, output directories use canonical exam names and a
 language subfolder, for example:
 
@@ -757,8 +1103,22 @@ paper (or includes `--top-category` if supplied). Each batch output has its own
 `test_001/paper1` and `test_001/paper2` categories.
 The runner preserves nested spec folders and does not add a year automatically
 when `--year` is omitted. Multiple discovered
-specs cannot target the same output directory. Successful jobs rebuild
-hierarchical combined Moodle XML after all jobs finish.
+specs cannot target the same output directory. Combined Moodle XML is not
+rebuilt by default. Add `--rebuild-combined-xml` to rebuild it across the output
+root after all jobs succeed. `--defer-combined-xml` explicitly selects the
+default of not rebuilding; the two flags cannot be combined.
+
+To rebuild existing outputs later at every folder level, use the existing
+standalone combiner:
+
+```bash
+python scripts/rebuild_combined_moodle_xml.py \
+  --output-root ../exam-practice-papers \
+  --subtree neet-ug/2028
+```
+
+Omit `--subtree` to rebuild the whole output root. A subtree rebuild updates
+that folder and its descendants, not its ancestors.
 
 `--resume` checks the saved configuration and output hashes and resumes a
 compatible checkpoint; without a checkpoint it starts a new run if the
@@ -798,7 +1158,7 @@ per-paper scheme; use a new output directory or `--force` for a fresh run.
 | `--standards STANDARD` | Override the standard inferred from the spec path. | Inferred |
 | `--tags TAGS` | Comma-separated global tags. | Empty |
 | `--difficulty-mix MIX` | Difficulty ratios. | `easy:0.2,medium:0.5,hard:0.3` |
-| `--num-tests COUNT` | Test sets per spec. | `1` |
+| `--num-tests COUNT` | Override the test-set count from the batch spec. | Batch spec value (for example, `50`) |
 | `--max-paper-attempts COUNT` | Maximum generation attempts per unfinished paper. | `3` |
 | `--reference-paper [PAPER_ID=]PATH` | PDF/OCR Markdown reference; repeat for paper-specific mappings. | None |
 | `--sample-pdf PATH` | Deprecated reference alias. Mutually exclusive with other reference options. | None |
@@ -809,6 +1169,7 @@ per-paper scheme; use a new output directory or `--force` for a fresh run.
 | `--parallel-workers COUNT` | Maximum concurrent spec runs. | `1` |
 | `--resume` | Resume existing checkpoints or start a new run. | False |
 | `--force` | Start fresh in an existing output directory. Cannot be combined with `--resume`. | False |
+| `--repair-invalid-xml` | Attempt AI syntax repair of malformed responses. | False |
 | `--dry-run` | Print commands without running them. | False |
 
 ### Artifact translation
@@ -861,6 +1222,7 @@ python scripts/run_path_mirrored_tutorial.py \
 | `--dry-run` | Print commands without running. | False |
 | `--force` | Regenerate matching tutorial output. | False |
 | `--generate-pdf` | Render generated tutorials to PDF. | False |
+| `--review-tutorial` | Run an additional AI review for each newly generated draft. | False |
 | `--render-pdf` | Re-render existing HTML to PDFs beside it without AI generation. | False |
 | `--disable-ocr-cache` | Force fresh Mistral OCR. | False |
 | `--verbose` | Print inferred per-file metadata. | False |
@@ -967,7 +1329,7 @@ python scripts/cleanup.py all
 
   The generator includes the corresponding grading instructions and validates newly generated single-choice XML. Multiple profiles are supported through the per-question policy tags above; numerical tolerances and answer correctness must still be reviewed. XML validation failures, including invalid policy assignments, trigger up to three generation attempts; invalid full-paper responses are retained under `.failed/` and are not published to the successful-response cache. A failed cached override is rejected without making a new AI call.
 - Prompt rules are under `prompts/core/`, `prompts/extractor/`, `prompts/generator/`, `prompts/instructions/`, and `prompts/translator/`.
-- Question generation and extraction rebuild combined XML only when `--rebuild-combined-xml` is supplied. Paper generation continues to rebuild after successful jobs.
+- Mirrored question generation, extraction, and paper generation rebuild combined XML only when `--rebuild-combined-xml` is supplied.
 - Run `python scripts/rebuild_combined_moodle_xml.py --output-root PATH [--subtree RELATIVE_PATH]` to rebuild hierarchical combined XML from existing outputs.
 - Do not import individual source XML and an ancestor combined XML together unless duplicate questions are intentional.
 - Enable **Get category from file** in Moodle for categorized XML imports.

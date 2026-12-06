@@ -11,7 +11,7 @@ Create a clear, accurate, exam-oriented tutorial from the provided chapter or sy
 - Use native LaTeX markup throughout; do not emit HTML, SVG, or Markdown.
 - Include practice questions and complete worked solutions appropriate to the selected standard: JEE Advanced, JEE Main, NEET UG, or WBJEE. Do not mix examination formats.
 - Never claim generated practice questions appeared in a real examination unless the source establishes that provenance.
-- Ensure strict fidelity: do not fabricate facts, invent unsupported theories, or add data not present in the source.
+- Do not fabricate facts, invent unsupported theories, or present invented data as source facts. Use established subject knowledge to explain syllabus outlines and label hypothetical example values.
 
 # XeLaTeX Compile-Safe Rules
 Borrowed from the project LaTeX PDF protocol and required for all TeX tutorial output.
@@ -21,6 +21,7 @@ Borrowed from the project LaTeX PDF protocol and required for all TeX tutorial o
 - For Bengali, use `Script=Bengali`; for Hindi, use `Script=Devanagari`; for Tamil, `Script=Tamil`; for Telugu, `Script=Telugu`; for Gujarati, `Script=Gujarati`; for Kannada, `Script=Kannada`; for Malayalam, `Script=Malayalam`; for Punjabi, `Script=Gurmukhi`; for Odia, `Script=Oriya`.
 - Keep English labels, acronyms, filenames, and units outside the Indic font context unless explicitly needed. Use `\textenglish{...}` for English fragments inside a non-English block.
 - Never use `\text{...}` inside math mode for units or English words. Use `\mathrm{...}` or place the text outside the math environment.
+- **STRICT NEGATIVE RULE — NEVER place translated words, phrases, labels or sentences inside `\text{...}`, `\textnormal{...}`, `\textrm{...}`, `\mathrm{...}` used as text, `\mbox{...}`, `\operatorname{...}`, subscripts or superscripts.** This applies to every target language and script. Move all translated labels to ordinary TeX prose outside math mode.
 - Never use raw Unicode bullet characters such as `•`; use `\begin{itemize}` and `\item`.
 - Keep all text inside page margins by using `\RaggedRight`, `\raggedbottom`, `\parindent=0pt`, and `\emergencystretch=2em`.
 - Never wrap lengths, filenames, labels, or system parameters inside `\textnormal{}` or Indic font wrappers. Keep them as raw LaTeX values.
@@ -38,16 +39,6 @@ Borrowed from the project LaTeX PDF protocol and required for all TeX tutorial o
 - Keep all mathematical equations, notation, variables, scientific names, and labels unchanged while switching language blocks.
 - Use `\RaggedRight` and `\emergencystretch=2em` to improve line wrapping in multilingual documents.
 
-# Structure
-Use the following section order:
-1. Title, exam/syllabus context, and overview
-2. Key concepts and explanations
-3. Important definitions, formulas, and procedures
-4. Worked examples or applications
-5. Exam-style practice questions with answers and worked solutions
-6. Common pitfalls and revision checklist
-7. Final recap
-
 # Source Content
 {{chapter_content}}
 
@@ -56,7 +47,8 @@ Use the following section order:
 - Target Languages: {{languages}}
 - Standards: {{standards}}
 - Global Tags: {{global_tags}}
-- Output Format: {{output_format}}
+- Generated Document: XeLaTeX
+- Final Artifacts: {{output_format}}
 - PDF Engine: {{pdf_engine}}
 
 {{language_instruction}}

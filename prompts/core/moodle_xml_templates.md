@@ -19,8 +19,6 @@ missing or ambiguous policy assignments. Do not confuse an answer's correctness
 with its final partial-credit weight. Reviewed extraction uses the source IDs,
 source option order and independently supplied paper-specific key instead.
 
-The generated XML MUST NOT contain `<correctfeedback>`, `<partiallycorrectfeedback>`, or `<incorrectfeedback>`. Use only `<generalfeedback format="html">` for the complete solution explanation.
-
 The skeletons in Sections 2-7 are text-only for brevity. Whenever a question, option, or explanation carries a diagram, photo, graph, or chemical structure, apply Section 8, except that native matching dropdown answers must remain plain text as specified in Section 6.1.
 
 ## 1. File Wrapper

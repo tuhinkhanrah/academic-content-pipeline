@@ -1,15 +1,19 @@
 """Apply reviewed, paper-specific grading to extracted Moodle questions."""
 
+import json
+import logging
 import math
 import re
 import xml.etree.ElementTree as ET
 from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
 from .chapter_sources import load_yaml
 from .grading_rules import grading_rule
 
+logger = logging.getLogger(__name__)
 
 _MOODLE_FRACTIONS = tuple(Decimal(value) for value in (
     "0", "0.05", "0.1", "0.1111111", "0.125", "0.1428571", "0.1666667",
@@ -45,13 +49,22 @@ def _moodle_fraction(value: Decimal) -> Decimal:
 
 def _profile_rule(scoring: dict[str, Any]) -> tuple[str, float, float]:
     mode = scoring.get("mode")
+    if mode == "bonus-all":
+        if set(scoring) != {"mode", "correct", "incorrect", "unanswered"}:
+            raise ValueError("Bonus scoring requires explicit correct, incorrect and unanswered marks.")
+        correct = _number(scoring["correct"], "Correct mark")
+        incorrect = _number(scoring["incorrect"], "Incorrect mark")
+        unanswered = _number(scoring["unanswered"], "Unanswered mark")
+        if correct <= 0 or incorrect != correct or unanswered != correct:
+            raise ValueError("Bonus scoring must award the same positive mark for every response, including unanswered.")
+        return mode, float(correct), float(incorrect)
     if mode == "conditional-multiple-choice":
         if "partial_rules" in scoring or "partial-per-correct" not in scoring:
             raise ValueError("Conditional scoring requires an explicit partial-per-correct mark, not free-text rules.")
         per_correct = _number(scoring["partial-per-correct"], "Partial mark per correct option")
         resolved = grading_rule(scoring)
-        if per_correct < 0 or per_correct >= _number(scoring["correct"], "Correct mark"):
-            raise ValueError("Partial mark per correct option must be non-negative and less than the full mark.")
+        if per_correct < 0 or per_correct > _number(scoring["correct"], "Correct mark"):
+            raise ValueError("Partial mark per correct option must be non-negative and no greater than the full mark.")
         return resolved
     if "partial-per-correct" in scoring:
         raise ValueError("partial-per-correct is valid only for conditional scoring.")
@@ -66,19 +79,36 @@ def _plugin_fraction(value: Decimal) -> str:
 
 
 def load_extraction_grading(path: Path) -> dict[str, Any]:
-    """Load a reviewed section mapping and answer key for one paper."""
+    """Load structured scoring and reviewed or explicitly unreviewed answers for one paper."""
     data = load_yaml(path)
     return validate_grading_profile(data)
 
 
 def validate_grading_profile(data: dict[str, Any]) -> dict[str, Any]:
-    """Validate a reviewed machine-readable grading contract bound to a PDF."""
-    if not isinstance(data, dict) or set(data) != {"source-sha256", "sections", "questions"}:
-        raise ValueError("Grading profile must contain source-sha256, sections and questions.")
+    """Validate a machine-readable grading contract bound to a PDF."""
+    if not isinstance(data, dict) or set(data) not in (
+        {"source-sha256", "sections", "questions"},
+        {"source-sha256", "sections", "answer-key"},
+    ):
+        raise ValueError("Grading profile must contain source-sha256, sections and either questions or answer-key.")
     if not isinstance(data["source-sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", data["source-sha256"]):
         raise ValueError("source-sha256 must be the lowercase SHA-256 digest of the paper PDF.")
-    validate_grading_contract(data["sections"], data["questions"])
+    if "questions" in data:
+        validate_grading_contract(data["sections"], data["questions"])
+    else:
+        if data["answer-key"] != "unreviewed":
+            raise ValueError("A policy-only profile must declare answer-key: unreviewed.")
+        validate_grading_sections(data["sections"])
     return data
+
+
+def validate_grading_sections(sections: dict[str, Any]) -> None:
+    if not isinstance(sections, dict) or not sections:
+        raise ValueError("Grading profile sections must be a nonempty mapping.")
+    for name, scoring in sections.items():
+        if not isinstance(name, str) or not name.strip() or not isinstance(scoring, dict):
+            raise ValueError("Each grading section needs a nonempty string name and scoring mapping.")
+        validate_grading_policy(scoring)
 
 
 def validate_grading_policy(scoring: dict[str, Any]) -> None:
@@ -91,8 +121,9 @@ def validate_grading_policy(scoring: dict[str, Any]) -> None:
     incorrect = _number(scoring["incorrect"], "Incorrect mark")
     if mode in {"single-choice", "numerical"}:
         _moodle_fraction(incorrect / mark)
-    if mode == "conditional-multiple-choice":
-        _plugin_fraction(_number(scoring["partial-per-correct"], "Partial mark") / mark)
+    if mode in {"conditional-multiple-choice", "exact-multiple-choice"}:
+        if mode == "conditional-multiple-choice":
+            _plugin_fraction(_number(scoring["partial-per-correct"], "Partial mark") / mark)
         _plugin_fraction(incorrect / mark)
 
 
@@ -100,10 +131,7 @@ def validate_grading_contract(sections: dict[str, Any], questions: dict[str, Any
     """Validate scoring and answer identities independently of their source."""
     if not isinstance(sections, dict) or not sections or not isinstance(questions, dict) or not questions:
         raise ValueError("Grading profile sections and questions must be nonempty mappings.")
-    for name, scoring in sections.items():
-        if not isinstance(name, str) or not name.strip() or not isinstance(scoring, dict):
-            raise ValueError("Each grading section needs a nonempty string name and scoring mapping.")
-        validate_grading_policy(scoring)
+    validate_grading_sections(sections)
     for question_id, entry in questions.items():
         if (not isinstance(question_id, str) or not question_id.strip()
                 or question_id != question_id.strip() or len(question_id) > 100
@@ -113,7 +141,10 @@ def validate_grading_contract(sections: dict[str, Any], questions: dict[str, Any
             raise ValueError(f"Question {question_id!r} must refer to a declared section.")
         scoring = sections[entry["section"]]
         mode, _, _ = _profile_rule(scoring)
-        if mode == "numerical":
+        if mode == "bonus-all":
+            if set(entry) != {"section"}:
+                raise ValueError(f"Question {question_id!r} bonus entry must contain only its section.")
+        elif mode == "numerical":
             if set(entry) != {"section", "answers"} or not isinstance(entry["answers"], list) or not entry["answers"]:
                 raise ValueError(f"Question {question_id!r} requires numerical answers.")
             values = []
@@ -127,9 +158,26 @@ def validate_grading_contract(sections: dict[str, Any], questions: dict[str, Any
             if len(set(values)) != len(values):
                 raise ValueError(f"Question {question_id!r} has duplicate numerical answers.")
         else:
-            options = entry.get("correct-options")
-            if set(entry) != {"section", "correct-options"} or not isinstance(options, list) or not options:
-                raise ValueError(f"Question {question_id!r} requires correct-options.")
+            if "accepted-sets" in entry:
+                sets = entry["accepted-sets"]
+                if mode != "exact-multiple-choice" or set(entry) != {"section", "accepted-sets"}:
+                    raise ValueError(f"Question {question_id!r} alternative sets require exact-multiple-choice scoring.")
+                if not isinstance(sets, list) or not sets:
+                    raise ValueError(f"Question {question_id!r} requires nonempty accepted-sets.")
+                normalized = []
+                for option_set in sets:
+                    if (not isinstance(option_set, list) or not option_set
+                            or any(type(option) is not int or option < 1 for option in option_set)
+                            or option_set != sorted(set(option_set))):
+                        raise ValueError(f"Question {question_id!r} has invalid accepted-sets.")
+                    normalized.append(tuple(option_set))
+                if len(normalized) != len(set(normalized)):
+                    raise ValueError(f"Question {question_id!r} has duplicate accepted-sets.")
+                options = sorted({option for option_set in normalized for option in option_set})
+            else:
+                options = entry.get("correct-options")
+                if set(entry) != {"section", "correct-options"} or not isinstance(options, list) or not options:
+                    raise ValueError(f"Question {question_id!r} requires correct-options.")
             if any(type(option) is not int or option < 1 for option in options) or len(set(options)) != len(options):
                 raise ValueError(f"Question {question_id!r} has invalid option positions.")
             if mode == "single-choice" and len(options) != 1:
@@ -140,9 +188,9 @@ def validate_grading_contract(sections: dict[str, Any], questions: dict[str, Any
                 (len(options) - 1) * Decimal(_plugin_fraction(
                     _number(scoring["partial-per-correct"], "Partial mark")
                     / _number(scoring["correct"], "Correct mark")
-                )) >= 1
+                )) > 1
             ):
-                raise ValueError(f"Question {question_id!r} partial credit must be less than full credit.")
+                raise ValueError(f"Question {question_id!r} partial credit must not exceed full credit.")
 
 
 def _set_unique(question: ET.Element, tag: str, value: str) -> None:
@@ -153,28 +201,356 @@ def _set_unique(question: ET.Element, tag: str, value: str) -> None:
     child.text = value
 
 
-def apply_extraction_grading(nodes: list[str], profile: dict[str, Any], *, complete: bool = False) -> list[str]:
+def extraction_grading_instructions(profile: dict[str, Any]) -> str:
+    sections = sorted(profile["sections"])
+    lines = [
+        "## Machine-readable extraction grading contract",
+        "For each question include exactly one Moodle tag grading-policy:policy-N from the list below.",
+        "Assign the policy matching the source subject and section. Do not guess missing or ambiguous rules.",
+        "Emit native multichoice or numerical XML, preserve source option order, and identify all proposed correct "
+        "choices with positive fractions totaling 100, or numerical answers with explicit tolerances.",
+        "The pipeline applies the policy; do not emit custom grading fields or claim that answers are verified.",
+        "For bonus-all, answer metadata does not establish a correct key; if usable answer metadata is unavailable, "
+        "flag the question as grading:unsupported instead of inventing it.",
+    ]
+    for index, name in enumerate(sections, 1):
+        lines.append(f"- grading-policy:policy-{index}: section={json.dumps(name, ensure_ascii=False)}, "
+                     f"scoring={json.dumps(profile['sections'][name], ensure_ascii=False, sort_keys=True)}")
+    if "questions" in profile:
+        identities = {key: entry["section"] for key, entry in profile["questions"].items()}
+        lines.extend([
+            "Include exactly one Moodle tag source-question:KEY, where KEY is the matching reviewed source "
+            "identity below. Distinguish subjects with repeated question numbers. Do not use idnumber for this.",
+            "Reviewed source identities and sections: " + json.dumps(identities, ensure_ascii=False, sort_keys=True),
+        ])
+    else:
+        lines.append("The answer key is unreviewed. Preserve review:required and flag unsupported cases.")
+    return "\n".join(lines)
+
+
+def _add_moodle_tag(question: ET.Element, value: str) -> None:
+    if any((node.text or "").strip() == value for node in question.findall("./tags/tag/text")):
+        return
+    container = question.find("tags")
+    if container is None:
+        container = ET.SubElement(question, "tags")
+    ET.SubElement(ET.SubElement(container, "tag"), "text").text = value
+
+
+MARKDOWN_GRADING_INSTRUCTIONS = """
+## Grading policy tags from the Markdown profile
+For each question use the matching scoped Scheme N, including any question-specific
+override, and include exactly one tag grading-policy:policy-N.
+For a rule that is fully stated and exactly expressible, also include:
+grading-mode:MODE, grading-correct:NUMBER, grading-incorrect:NUMBER and
+grading-unanswered:NUMBER. MODE must be single-choice, numerical,
+proportional-multiple-choice, conditional-multiple-choice, exact-multiple-choice,
+or bonus-all. For conditional-multiple-choice also include
+grading-partial-per-correct:NUMBER. Use decimal numbers (not fractions).
+The program currently recognizes conditional partial credit only for the
+four-option +4/+3/+2/+1 rule; proportional partial credit requires review.
+Bonus scoring must explicitly include blank responses. For multiple-choice identify all proposed
+correct choices with positive fractions totaling 100; for numerical answers
+provide fraction 100 and explicit tolerances. Preserve original option order.
+The program, not AI, sets the final Moodle question type and grading fields.
+Use grading:unsupported instead of a policy if the rule, scope, answer, exception,
+or response format is unclear or cannot be represented exactly. Never infer a
+rule from another section, an unsourced default, an alternative key, or a matrix
+rule. Do not invent a key or scoring parameters. These proposals are unreviewed.
+""".strip()
+
+
+def _markdown_schemes(markdown: str) -> dict[int, dict[str, str]]:
+    result: dict[int, dict[str, str]] = {}
+    number = None
+    for line in markdown.splitlines():
+        match = re.match(r"^### Scheme ([1-9][0-9]*): ", line)
+        if match:
+            number = int(match.group(1))
+            if number in result:
+                raise ValueError(f"Duplicate Markdown grading scheme {number}.")
+            result[number] = {}
+        elif number is not None and line.startswith("- Origin: "):
+            if "origin" in result[number]:
+                raise ValueError(f"Duplicate origin for Markdown grading scheme {number}.")
+            result[number]["origin"] = line.removeprefix("- Origin: ").strip().strip("`")
+        elif number is not None and line.startswith("- Marking scheme: "):
+            if "scheme" in result[number]:
+                raise ValueError(f"Duplicate rule for Markdown grading scheme {number}.")
+            result[number]["scheme"] = line.removeprefix("- Marking scheme: ").strip()
+    if not result or any(
+        entry.get("origin") not in {"paper", "default", "unknown"} or not entry.get("scheme")
+        for entry in result.values()
+    ):
+        raise ValueError("Markdown grading profile has missing or invalid scheme origins.")
+    return result
+
+
+def _check_markdown_scoring(scoring: dict[str, Any], scheme: str) -> None:
+    text = scheme.casefold()
+    mode = scoring["mode"]
+    if re.search(r"\b(alternative|alternatives|matrix|matrices)\b", text):
+        raise ValueError("Alternative-key and matrix rules require separate review.")
+    if "partial" in text and mode not in {"conditional-multiple-choice", "proportional-multiple-choice"}:
+        raise ValueError("The proposed mode does not represent the stated partial-credit rule.")
+    if mode == "conditional-multiple-choice":
+        clauses = [re.sub(r"\s+", " ", clause.strip().rstrip(".")) for clause in text.split(";")]
+        expected = [
+            "full marks : +4 only if (all) the correct option(s) is(are) chosen",
+            "partial marks : +3 if all the four options are correct but only three options are chosen",
+            "partial marks : +2 if three or more options are correct but only two options are chosen, both of which are correct",
+            "partial marks : +1 if two or more options are correct but only one option is chosen and it is a correct option",
+            "zero marks : 0 if none of the options is chosen (i.e. the question is unanswered)",
+        ]
+        if (len(clauses) != 6 or clauses[:5] != expected
+                or not re.fullmatch(r"negative marks : -\d+(?:\.\d+)? in all other cases", clauses[5])
+                or scoring["correct"] != 4 or scoring["partial-per-correct"] != 1):
+            raise ValueError("The conditional partial-credit conditions are not a recognized exact rule.")
+    if mode == "proportional-multiple-choice":
+        raise ValueError("Proportional partial-credit conditions require separate review.")
+    if mode == "bonus-all" and not (
+        re.search(r"\ball candidates\b", text)
+        and re.search(r"\bincluding\b[^.;]*(?:unanswered|blank)", text)
+    ):
+        raise ValueError("The proposed bonus must explicitly include blank responses.")
+    if mode == "numerical" and not re.search(r"\b(integer|numerical|decimal)\b", text):
+        raise ValueError("The proposed numerical format is not stated.")
+    if mode in {"single-choice", "conditional-multiple-choice", "proportional-multiple-choice",
+                "exact-multiple-choice"} and not re.search(r"\b(option|options|bubble|bubbles)\b", text):
+        raise ValueError("The proposed choice format is not stated.")
+    for label, field in (("full", "correct"), ("negative", "incorrect")):
+        match = re.search(rf"\b{label}\s+marks?\s*:\s*([+-]?\d+(?:\.\d+)?(?:/\d+)?)", text)
+        if match and abs(float(Fraction(match.group(1))) - scoring[field]) > 0.00000005:
+            raise ValueError(f"Proposed {field} mark contradicts the Markdown rule.")
+    values = []
+    for token in re.findall(r"(?<![\w.])[+-]?\d+(?:\.\d+)?(?:/\d+)?(?!\w)", text):
+        try:
+            values.append(float(Fraction(token)))
+        except (ValueError, ZeroDivisionError) as exc:
+            raise ValueError("Invalid mark in Markdown grading rule.") from exc
+    for field in ("correct", "incorrect", "unanswered", "partial-per-correct"):
+        if field in scoring and not any(abs(value - scoring[field]) <= 0.00000005 for value in values):
+            raise ValueError(f"Proposed {field} mark is not stated in the Markdown rule.")
+    if scoring["incorrect"] == 0 and not re.search(r"all other cases|incorrect|wrong|no negative", text):
+        raise ValueError("The Markdown rule does not state the incorrect-answer mark.")
+    if scoring["unanswered"] == 0 and not re.search(r"unanswered|none|no answer|all other cases", text):
+        raise ValueError("The Markdown rule does not state the unanswered mark.")
+
+
+_MARKDOWN_GRADING_FIELDS = {
+    "mode": "grading-mode:",
+    "correct": "grading-correct:",
+    "incorrect": "grading-incorrect:",
+    "unanswered": "grading-unanswered:",
+    "partial-per-correct": "grading-partial-per-correct:",
+}
+
+
+def _markdown_scoring(tags: list[str]) -> dict[str, Any]:
+    values: dict[str, str] = {}
+    for name, prefix in _MARKDOWN_GRADING_FIELDS.items():
+        matches = [tag[len(prefix):] for tag in tags if tag.startswith(prefix)]
+        if len(matches) > 1:
+            raise ValueError(f"Duplicate {prefix} tag.")
+        if matches:
+            values[name] = matches[0]
+    if not all(name in values for name in ("mode", "correct", "incorrect", "unanswered")):
+        raise ValueError("Missing structured grading tags.")
+    scoring: dict[str, Any] = {"mode": values["mode"]}
+    for name in ("correct", "incorrect", "unanswered", "partial-per-correct"):
+        if name in values:
+            scoring[name] = float(_number(values[name], name))
+    if values["mode"] in {"conditional-multiple-choice", "proportional-multiple-choice"}:
+        scoring["partial"] = True
+    validate_grading_policy(scoring)
+    return scoring
+
+
+def apply_markdown_grading(nodes: list[str], markdown: str) -> list[str]:
+    """Apply unreviewed AI-proposed policy tags; preserve unsupported questions explicitly."""
+    schemes = _markdown_schemes(markdown)
+    questions = [ET.fromstring(node) for node in nodes]
+    candidates: list[tuple[int | None, dict[str, Any] | None, str | None]] = []
+    proposals: dict[int, list[dict[str, Any]]] = {}
+    for question in questions:
+        tags = [(tag.text or "").strip() for tag in question.findall("./tags/tag/text")]
+        policies = [tag for tag in tags if tag.startswith("grading-policy:")]
+        reason = None
+        number = None
+        scoring = None
+        if "grading:unsupported" in tags:
+            reason = "AI flagged the grading as unsupported"
+        elif len(policies) != 1 or not re.fullmatch(r"grading-policy:policy-[1-9][0-9]*", policies[0]):
+            reason = "missing, duplicate, or malformed policy tag"
+        else:
+            number = int(policies[0].removeprefix("grading-policy:policy-"))
+            scheme = schemes.get(number)
+            if not scheme or scheme["origin"] != "paper":
+                reason = "unknown, unsupported, or unsourced policy"
+            else:
+                try:
+                    scoring = _markdown_scoring(tags)
+                    proposals.setdefault(number, []).append(scoring)
+                    _check_markdown_scoring(scoring, scheme["scheme"])
+                    if scoring["mode"] == "conditional-multiple-choice" and len(question.findall("answer")) != 4:
+                        raise ValueError("The recognized conditional rule requires four options.")
+                except ValueError as exc:
+                    reason = str(exc)
+        candidates.append((number, scoring, reason))
+    conflicts = {
+        number for number, values in proposals.items()
+        if any(value != values[0] for value in values[1:])
+    }
+    output = []
+    for question, (number, scoring, reason) in zip(questions, candidates):
+        if number in conflicts:
+            reason = "conflicting scoring proposals for the same Markdown policy"
+        if reason is None:
+            profile = {"sections": {"policy": scoring}, "answer-key": "unreviewed"}
+            policy = next(tag for tag in question.findall("./tags/tag/text")
+                          if (tag.text or "").strip().startswith("grading-policy:"))
+            original_policy = policy.text
+            policy.text = "grading-policy:policy-1"
+            try:
+                graded = apply_extraction_grading([ET.tostring(question, encoding="unicode")], profile)[0]
+            except ValueError as exc:
+                reason = str(exc)
+            else:
+                question = ET.fromstring(graded)
+                next(tag for tag in question.findall("./tags/tag/text")
+                     if (tag.text or "").strip() == "grading-policy:policy-1").text = original_policy
+            if reason is not None:
+                policy.text = original_policy
+        if reason is not None:
+            logger.warning("Unverified Markdown grading for %s: %s; flagged as unsupported.",
+                           question.findtext("name/text") or "unnamed question", reason)
+            _add_moodle_tag(question, "review:required")
+            _add_moodle_tag(question, "grading:unsupported")
+        for container in question.findall("tags"):
+            for tag in container.findall("tag"):
+                value = (tag.findtext("text") or "").strip()
+                if any(value.startswith(prefix) for prefix in _MARKDOWN_GRADING_FIELDS.values()):
+                    container.remove(tag)
+        output.append(ET.tostring(question, encoding="unicode"))
+    return output
+
+
+def _unreviewed_entry(question: ET.Element, section: str, mode: str) -> dict[str, Any]:
+    entry: dict[str, Any] = {"section": section}
+    answers = question.findall("answer")
+    if mode == "bonus-all":
+        fractions = [_number(answer.get("fraction"), "Answer fraction") for answer in answers]
+        if (not fractions or any(f < -100 or f > 100 for f in fractions) or not any(f > 0 for f in fractions)
+                or any(not (answer.findtext("text") or "").strip() for answer in answers)):
+            raise ValueError("Bonus questions require valid answer metadata with positive credit.")
+        if question.get("type") == "numerical":
+            for answer in answers:
+                _number(answer.findtext("text"), "Answer value")
+                if _number(answer.findtext("tolerance"), "Answer tolerance") < 0:
+                    raise ValueError("Answer tolerance must not be negative.")
+        elif question.get("type") == "multichoice":
+            single = (question.findtext("single") or "").strip().lower()
+            if (single in {"true", "1"} and not any(f == 100 for f in fractions)) or (
+                single in {"false", "0"} and abs(sum(max(f, 0) for f in fractions) - 100) > Decimal("0.0001")
+            ):
+                raise ValueError("Bonus choice fractions do not have valid nominal credit.")
+        return entry
+    if mode == "numerical":
+        values = []
+        for answer in answers:
+            if _number(answer.get("fraction"), "Answer fraction") != 100:
+                raise ValueError("Unreviewed numerical answers must have fraction 100.")
+            value = answer.findtext("text")
+            tolerance = answer.findtext("tolerance")
+            _number(value, "Answer value")
+            if _number(tolerance, "Answer tolerance") < 0:
+                raise ValueError("Answer tolerance must not be negative.")
+            values.append({"value": value, "tolerance": tolerance})
+        if not values:
+            raise ValueError("Unreviewed numerical questions require proposed answers.")
+        entry["answers"] = values
+    else:
+        fractions = [_number(answer.get("fraction"), "Answer fraction") for answer in answers]
+        if any(f < -100 or f > 100 for f in fractions) or abs(sum(max(f, 0) for f in fractions) - 100) > Decimal("0.0001"):
+            raise ValueError("Unreviewed correct choice fractions must be finite and total 100.")
+        entry["correct-options"] = [index for index, fraction in enumerate(fractions, 1) if fraction > 0]
+    return entry
+
+
+def apply_extraction_grading(nodes: list[str], profile: dict[str, Any], *, complete: bool = False,
+                             enforce_policy_tags: bool = True) -> list[str]:
     """Validate identities and apply the reviewed key and configured Moodle scoring."""
     output = []
     seen: set[str] = set()
+    sections = sorted(profile["sections"])
+    reviewed = "questions" in profile
     for node in nodes:
         question = ET.fromstring(node)
+        tags = [(tag.text or "").strip() for tag in question.findall("./tags/tag/text")]
+        if "grading:unsupported" in tags:
+            raise ValueError("Unsupported grading cannot be applied from a grading profile.")
+        policies = [tag for tag in tags if tag.startswith("grading-policy:")]
+        identities = [tag for tag in tags if tag.startswith("source-question:")]
+        if len(policies) > 1 or len(identities) > 1:
+            raise ValueError("Duplicate grading-policy or source-question tags.")
+        section = None
+        if enforce_policy_tags and policies:
+            match = re.fullmatch(r"grading-policy:policy-([1-9][0-9]*)", policies[0])
+            if not match or int(match.group(1)) > len(sections):
+                raise ValueError(f"Unknown grading policy tag: {policies[0]!r}.")
+            section = sections[int(match.group(1)) - 1]
+        elif enforce_policy_tags and not reviewed:
+            raise ValueError("Missing grading-policy tag.")
+        if enforce_policy_tags and identities and not policies:
+            raise ValueError("Missing grading-policy tag for reviewed source identity.")
         ids = question.findall("idnumber")
-        question_id = (ids[0].text or "") if len(ids) == 1 else ""
-        if not question_id or question_id in seen:
-            raise ValueError(f"Missing or duplicate source question idnumber: {question_id!r}.")
-        seen.add(question_id)
-        entry = profile["questions"].get(question_id)
-        if entry is None:
-            raise ValueError(f"No reviewed grading entry for source question {question_id!r}.")
-        scoring = profile["sections"][entry["section"]]
+        question_id = identities[0][len("source-question:"):] if identities else (
+            (ids[0].text or "") if len(ids) == 1 else ""
+        )
+        if reviewed:
+            if not question_id or question_id in seen:
+                raise ValueError(f"Missing or duplicate source question identity: {question_id!r}.")
+            seen.add(question_id)
+            entry = profile["questions"].get(question_id)
+            if entry is None:
+                raise ValueError(f"No reviewed grading entry for source question {question_id!r}.")
+            if section is not None and section != entry["section"]:
+                raise ValueError(f"Question {question_id!r} grading-policy does not match the reviewed section.")
+            section = entry["section"]
+            if enforce_policy_tags and not policies:
+                _add_moodle_tag(question, f"grading-policy:policy-{sections.index(section) + 1}")
+        else:
+            if section is None:
+                raise ValueError("Missing grading-policy tag.")
+            mode = _profile_rule(profile["sections"][section])[0]
+            entry = _unreviewed_entry(question, section, mode)
+            validate_grading_contract({section: profile["sections"][section]}, {"unreviewed": entry})
+            _add_moodle_tag(question, "review:required")
+        if reviewed and "review:required" in tags:
+            raise ValueError(f"Question {question_id!r} requires manual review before applying the reviewed key.")
+        scoring = profile["sections"][section]
         mode, correct, incorrect = _profile_rule(scoring)
+        if enforce_policy_tags and policies and mode in {
+            "single-choice", "proportional-multiple-choice", "conditional-multiple-choice", "exact-multiple-choice"
+        }:
+            single = (question.findtext("single") or "").strip().lower()
+            expected = {"true", "1"} if mode == "single-choice" else {"false", "0"}
+            if single not in expected:
+                raise ValueError(f"Question {question_id!r} response format does not match its grading policy.")
         mark = _number(scoring["correct"], "Correct mark")
         wrong = _number(scoring["incorrect"], "Incorrect mark")
         answers = question.findall("answer")
         if any(len(answer.findall("text")) != 1 for answer in answers):
             raise ValueError(f"Question {question_id!r} must have exactly one text element per answer.")
-        if mode == "numerical":
+        if mode == "bonus-all":
+            if question.get("type") == "numerical" and answers:
+                question.set("type", "bsbonusnum")
+            elif (question.get("type") == "multichoice" and len(answers) >= 2
+                  and (question.findtext("single") or "").strip().lower() in {"true", "1", "false", "0"}):
+                question.set("type", "bsbonuschoice")
+            else:
+                raise ValueError(f"Question {question_id!r} has an unsupported bonus response format.")
+        elif mode == "numerical":
             if question.get("type") != "numerical":
                 raise ValueError(f"Question {question_id!r} must be numerical.")
             if (
@@ -219,30 +595,36 @@ def apply_extraction_grading(nodes: list[str], profile: dict[str, Any], *, compl
         else:
             if question.get("type") != "multichoice" or len(answers) < 2:
                 raise ValueError(f"Question {question_id!r} must be multichoice with at least two options.")
+            if question.findall("acceptedsets"):
+                raise ValueError(f"Question {question_id!r} contains unexpected alternative-set grading.")
             if any(not (answer.findtext("text") or "").strip() for answer in answers):
                 raise ValueError(f"Question {question_id!r} contains an empty option.")
-            choices = entry["correct-options"]
+            sets = entry.get("accepted-sets")
+            choices = sorted({choice for group in sets for choice in group}) if sets else entry["correct-options"]
             if max(choices) > len(answers):
                 raise ValueError(f"Question {question_id!r} refers to an absent option.")
             _set_unique(question, "single", "true" if mode == "single-choice" else "false")
-            if mode == "conditional-multiple-choice":
+            if mode in {"conditional-multiple-choice", "exact-multiple-choice"}:
                 question.set("type", "bsconditional")
                 _set_unique(question, "partialfraction", _plugin_fraction(
-                    _number(scoring["partial-per-correct"], "Partial mark") / mark
+                    _number(scoring.get("partial-per-correct", 0), "Partial mark") / mark
                 ))
                 _set_unique(question, "wrongfraction", _plugin_fraction(wrong / mark))
+                _set_unique(question, "exactonly", "1" if mode == "exact-multiple-choice" else "0")
+                if sets:
+                    _set_unique(question, "acceptedsets", json.dumps(sets, separators=(",", ":")))
             for index, answer in enumerate(answers, 1):
                 fraction = (
                     100 if mode == "single-choice" else 100 * _moodle_fraction(Decimal(1) / len(choices))
                 ) if index in choices else (
                     100 * _moodle_fraction(wrong / mark) if mode == "single-choice"
-                    else 0 if mode == "conditional-multiple-choice" else -100
+                    else 0 if mode in {"conditional-multiple-choice", "exact-multiple-choice"} else -100
                 )
                 answer.set("fraction", f"{fraction:.7f}")
         _set_unique(question, "defaultgrade", f"{correct:.7f}")
         _set_unique(question, "penalty", "0.0000000")
         output.append(ET.tostring(question, encoding="unicode"))
-    if complete:
+    if complete and reviewed:
         missing = set(profile["questions"]) - seen
         if missing:
             raise ValueError(f"Reviewed question IDs missing from extraction: {sorted(missing)}.")

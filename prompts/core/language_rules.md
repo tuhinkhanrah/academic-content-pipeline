@@ -3,8 +3,7 @@
 ### English XML
 === LANGUAGE & FORMAT LAWS ===
 - Output all questions, choices, and explanations strictly in English.
-- Output only complete `<question ...>...</question>` nodes.
-- The question type must be in the root attribute, for example `<question type="multichoice">`.
+- Follow the XML output contract for the complete document; each question must have a type in its root attribute, for example `<question type="multichoice">`.
 
 ### Bilingual XML
 === BILINGUAL LANGUAGE & FORMAT LAWS ({{primary_lang}} + {{target_secondary}}) ===
@@ -12,8 +11,9 @@ Generate every question, choice, and feedback explanation in a stacked bilingual
 1. In `<questiontext>` and `<generalfeedback>`, provide the complete {{primary_lang}} text first, followed by the complete {{target_secondary}} translation.
 2. `<generalfeedback>` must be fully bilingual. Every reasoning step and calculation step must appear in both languages.
 3. Separate language versions in `<questiontext>` and `<generalfeedback>` with a clean line break or `<hr/>`.
-4. For choices, output only the {{primary_lang}} option text.
-5. Output only complete `<question ...>...</question>` nodes.
+4. For original choices, output only the {{primary_lang}} option text. If an
+   editorial or manual-review placeholder choice is added under the extraction
+   rules, provide that choice in both requested languages.
 6. Do not translate mathematical symbols, formulas, chemical equations, or LaTeX variables inside `\(...\)` or `\[...\]` delimiters.
 7. Emit only individual language tags, never combined tags.
 

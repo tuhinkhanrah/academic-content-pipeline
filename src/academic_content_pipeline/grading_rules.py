@@ -41,7 +41,7 @@ def grading_rule(scoring: dict[str, Any], types: set[str] | None = None) -> tupl
             raise ValueError("Multiple-response scoring requires an explicit grading mode.")
         mode = "numerical" if "numerical" in kinds else "single-choice"
         scoring = {"incorrect": 0, "unanswered": 0, **scoring}
-    if mode not in {"single-choice", "numerical", "proportional-multiple-choice", "conditional-multiple-choice"}:
+    if mode not in {"single-choice", "numerical", "proportional-multiple-choice", "conditional-multiple-choice", "exact-multiple-choice"}:
         raise ValueError(f"Unsupported grading mode: {mode!r}.")
     for key in ("correct", "incorrect", "unanswered"):
         value = scoring.get(key)
@@ -54,7 +54,7 @@ def grading_rule(scoring: dict[str, Any], types: set[str] | None = None) -> tupl
     if "matching" in kinds:
         raise ValueError("Native matching grading is not supported by these grading modes.")
     expected_kind = (
-        "multiple-choice" if mode in {"proportional-multiple-choice", "conditional-multiple-choice"}
+        "multiple-choice" if mode in {"proportional-multiple-choice", "conditional-multiple-choice", "exact-multiple-choice"}
         else mode
     )
     if kinds and kinds != {expected_kind}:
@@ -71,9 +71,9 @@ def grading_rule(scoring: dict[str, Any], types: set[str] | None = None) -> tupl
             or not isinstance(partial, (int, float))
             or not math.isfinite(partial)
             or partial < 0
-            or partial >= correct
+            or partial > correct
         ):
-            raise ValueError("Conditional multiple-response grading requires an explicit partial-per-correct mark below the full mark.")
+            raise ValueError("Conditional multiple-response grading requires an explicit partial-per-correct mark no greater than the full mark.")
     elif scoring.get("partial") or scoring.get("partial_rules") or "partial-per-correct" in scoring:
         raise ValueError(f"Partial credit is not supported for grading mode {mode!r}.")
     return mode, correct, incorrect
@@ -111,6 +111,12 @@ def moodle_grading_instructions(scoring: dict[str, Any], types: set[str] | None 
             f"Full credit is {correct:g}; a proper correct-only subset earns "
             f"{scoring['partial-per-correct']:g} per selected correct option; any "
             f"incorrect selection earns {incorrect:g}; unanswered earns zero."
+        )
+    elif mode == "exact-multiple-choice":
+        lines.append(
+            "The pipeline finalizes type=bsconditional with exactonly=1; "
+            f"the exact correct set earns {correct:g}, any other nonempty selection "
+            f"earns {incorrect:g}, and unanswered earns zero."
         )
     elif mode == "numerical" and incorrect < 0:
         lines.append(

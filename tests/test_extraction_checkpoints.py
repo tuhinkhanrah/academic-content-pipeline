@@ -5,14 +5,20 @@ import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from academic_content_pipeline.content_processors import (
     QuestionPaperExtractor,
+    flag_unreviewed_grading,
     is_ncert_exemplar_source,
     load_question_checkpoint,
     ncert_exemplar_section_context,
     validate_ncert_exemplar_questions,
+)
+from academic_content_pipeline.pipeline_utils import (
+    assemble_prompt_files,
+    build_language_instructions,
+    load_prompt_template,
 )
 
 
@@ -48,6 +54,7 @@ class FakeCommunicator:
         invalid_pages=None,
     ):
         self.calls = []
+        self.system_instructions = []
         self.fail_on_call = fail_on_call
         self.question_prefix = question_prefix
         self.empty_pages = set(empty_pages or [])
@@ -55,6 +62,7 @@ class FakeCommunicator:
 
     def generate(self, **kwargs):
         self.calls.append(kwargs["contents"].page_range)
+        self.system_instructions.append(kwargs["system_instruction"])
         if len(self.calls) == self.fail_on_call:
             raise RuntimeError("simulated network failure")
         page_number = kwargs["contents"].page_range[0]
@@ -74,6 +82,202 @@ class FakeCommunicator:
 
 
 class ExtractionCheckpointTests(unittest.TestCase):
+    def test_unreviewed_grading_is_flagged_without_losing_cdata(self):
+        xml = ('<quiz><question type="category"><category><text>x</text></category></question>'
+               '<question type="multichoice"><questiontext><text><![CDATA[<p>x</p>]]></text>'
+               '</questiontext><tags><tag><text>review:required</text></tag></tags></question>'
+               '<question type="numerical"><name><text>x</text></name></question></quiz>')
+        flagged = flag_unreviewed_grading(xml)
+        self.assertIn("<![CDATA[<p>x</p>]]>", flagged)
+        root = ET.fromstring(flagged)
+        self.assertEqual(root[0].findall("tags/tag"), [])
+        self.assertEqual([q.findtext("tags/tag/text") for q in root[1:]], ["review:required"] * 2)
+        self.assertEqual(len(root[1].findall("tags/tag")), 1)
+
+    def test_assembled_extraction_prompt_has_one_quiz_output_contract(self):
+        repository_root = Path(__file__).resolve().parents[1]
+        prompts = repository_root / "prompts"
+        rule_files = {
+            "main_prompt": prompts / "extractor" / "wbjee.md",
+            "xml_rules": prompts / "core" / "moodle_xml_rules.md",
+            "xml_extraction_rules": prompts / "core" / "moodle_xml_extraction_rules.md",
+            "reasoning_rules": prompts / "core" / "reasoning_rules.md",
+            "tags_rules": prompts / "core" / "naming_and_tags_rules.md",
+            "templates": prompts / "core" / "moodle_xml_templates.md",
+        }
+        system_instruction = assemble_prompt_files(
+            rule_files,
+            mode="extract",
+            output_format="xml",
+        )
+        language_instruction, _ = build_language_instructions(["english"])
+        extraction_contract = load_prompt_template(
+            prompts / "core" / "extraction_contract.md",
+            language_instruction=language_instruction,
+            standards="wbjee",
+            global_tags="",
+        )
+        full_prompt = f"{system_instruction}\n\n{extraction_contract}"
+
+        self.assertIn("Output one well-formed `<quiz>` document", full_prompt)
+        self.assertIn("return `<quiz></quiz>`", full_prompt)
+        self.assertNotIn("Output only complete `<question", full_prompt)
+        self.assertNotIn("return an empty string", full_prompt.lower())
+
+    def test_marking_profile_generated_once_attached_to_every_batch_and_reused(self):
+        class CaptureCommunicator(FakeCommunicator):
+            def __init__(self):
+                super().__init__()
+                self.instructions = []
+
+            def generate(self, **kwargs):
+                self.instructions.append(kwargs["system_instruction"])
+                return super().generate(**kwargs)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pdf = root / "paper.pdf"
+            pdf.write_bytes(b"pdf")
+            output = root / "output"
+            backend = Mock(client=object(), model_name="grading-model")
+            backend.generate.return_value = '{"scheme_status":"missing","schemes":[]}'
+            communicator = CaptureCommunicator()
+            page_checker = FakePageChecker()
+            page_checker.generate = Mock(return_value=json.dumps({
+                "is_instruction_page": True,
+                "summary": "Instruction summary marker",
+            }))
+            extractor = QuestionPaperExtractor(
+                communicator=communicator, page_check_communicator=page_checker,
+                ocr_engine=FakeOCR(), batch_size=1, rate_limit_delay=0,
+                use_grading_profile=True, grading_profile_model="grading-model",
+            )
+            with patch(
+                "academic_content_pipeline.grading_profiles.SingleShotBackend",
+                return_value=backend,
+            ) as factory:
+                path = extractor.process_file(pdf, output)
+                self.assertTrue(all(
+                    q.findtext("tags/tag/text") == "review:required"
+                    for q in ET.parse(path).getroot().findall("question")
+                    if q.get("type") != "category"
+                ))
+                factory.assert_called_once_with(model_name="grading-model")
+                self.assertEqual(backend.generate.call_args.kwargs["contents"], FakeOCR().full_markdown)
+                self.assertEqual(len(communicator.instructions), 3)
+                page_checker.generate.assert_not_called()
+                profile = output / "paper" / "grading-profile.md"
+                self.assertIn(
+                    "- Marking scheme: correct +1, incorrect 0, unanswered 0",
+                    profile.read_text(),
+                )
+                metadata = json.loads(
+                    (output / "paper" / "grading-profile.meta.json").read_text()
+                )
+                self.assertEqual(metadata["scheme_status"], "missing")
+                self.assertEqual(metadata["review_status"], "unreviewed")
+                for instruction in communicator.instructions:
+                    self.assertIn("- Origin: `default`", instruction)
+                    self.assertNotIn("Source PDF SHA-256", instruction)
+                    self.assertNotIn("AI response JSON repaired", instruction)
+                    self.assertNotIn("Scheme status", instruction)
+                    self.assertNotIn("Review status", instruction)
+                    self.assertNotIn("- Evidence:", instruction)
+                    self.assertIn("marking rules, not answers", instruction)
+                    self.assertNotIn("INSTRUCTION PAGE", instruction)
+                manifest = json.loads((output / "paper_english.extract.json").read_text())
+                self.assertIn("grading_profile_markdown_sha256", manifest["configuration"])
+                self.assertEqual(extractor.process_file(pdf, output), path)
+                self.assertEqual(factory.call_count, 1)
+                extractor.force_overwrite = True
+                extractor.process_file(pdf, output)
+                self.assertEqual(factory.call_count, 1)
+                extractor.force_overwrite = False
+
+                profile.write_text(profile.read_text() + "\nReviewed adjustment.\n", encoding="utf-8")
+                extractor.resume = True
+                with self.assertRaisesRegex(ValueError, "settings differ"):
+                    extractor.process_file(pdf, output)
+                self.assertEqual(len(communicator.instructions), 6)
+
+    def test_instruction_summary_is_used_when_no_grading_profile_exists(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pdf = root / "paper.pdf"
+            pdf.write_bytes(b"pdf")
+            page_checker = FakePageChecker()
+            page_checker.generate = Mock(return_value=json.dumps({
+                "is_instruction_page": True,
+                "summary": "Instruction summary marker",
+            }))
+            communicator = FakeCommunicator()
+            extractor = self.make_extractor(communicator)
+            extractor.page_check_communicator = page_checker
+
+            self.run_file(extractor, pdf, root / "output")
+
+            page_checker.generate.assert_called_once()
+            self.assertIn(
+                "### INSTRUCTION PAGE\nInstruction summary marker",
+                communicator.system_instructions[0],
+            )
+
+    def test_partial_extraction_prepares_profile_from_whole_paper_ocr(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pdf = root / "paper.pdf"
+            pdf.write_bytes(b"pdf")
+            ocr = FakeOCR()
+            ocr.process_pdf = Mock(wraps=ocr.process_pdf)
+            extractor = QuestionPaperExtractor(
+                communicator=FakeCommunicator(), page_check_communicator=FakePageChecker(),
+                ocr_engine=ocr, page_range=[2, 3], use_grading_profile=True,
+                batch_size=1, rate_limit_delay=0, default_scheme="+1/-1/3",
+            )
+            backend = Mock(client=object(), model_name="profile-model")
+            backend.generate.return_value = '{"scheme_status":"missing","schemes":[]}'
+            with patch(
+                "academic_content_pipeline.grading_profiles.SingleShotBackend",
+                return_value=backend,
+            ):
+                self.run_file(extractor, pdf, root / "output")
+            self.assertEqual(
+                [call.kwargs["page_range"] for call in ocr.process_pdf.call_args_list],
+                [None, [2, 3]],
+            )
+            self.assertEqual(backend.generate.call_args.kwargs["contents"], ocr.full_markdown)
+
+    def test_profile_generation_failure_stops_before_question_extraction(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pdf = root / "paper.pdf"
+            pdf.write_bytes(b"pdf")
+            communicator = FakeCommunicator()
+            extractor = self.make_extractor(communicator)
+            extractor.use_grading_profile = True
+            with patch(
+                "academic_content_pipeline.content_processors.ensure_profile",
+                side_effect=ValueError("Invalid grading response"),
+            ):
+                with self.assertRaisesRegex(ValueError, "Invalid grading response"):
+                    self.run_file(extractor, pdf, root / "output")
+            self.assertFalse(communicator.calls)
+
+    def test_disabled_profile_does_not_generate_or_attach_existing_sidecar(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pdf = root / "paper.pdf"
+            pdf.write_bytes(b"pdf")
+            profile = root / "output" / "paper" / "grading-profile.md"
+            profile.parent.mkdir(parents=True)
+            profile.write_text("Not enabled", encoding="utf-8")
+            extractor = self.make_extractor(FakeCommunicator())
+            with patch("academic_content_pipeline.content_processors.ensure_profile") as ensure:
+                self.run_file(extractor, pdf, root / "output")
+            ensure.assert_not_called()
+            self.assertIsNone(extractor.grading_profile_markdown)
+            self.assertNotIn("grading_profile_markdown_sha256", extractor._checkpoint_configuration())
+
     def make_extractor(self, communicator, *, resume=False, replace_pages=None):
         return QuestionPaperExtractor(
             communicator=communicator,
@@ -86,10 +290,16 @@ class ExtractionCheckpointTests(unittest.TestCase):
         )
 
     def run_file(self, extractor, pdf_path, output_dir):
+        def assemble_prompt(*args, **kwargs):
+            summary = kwargs.get("instruction_page_summary")
+            if summary:
+                return f"system instruction\n\n### INSTRUCTION PAGE\n{summary}"
+            return "system instruction"
+
         with (
             patch(
                 "academic_content_pipeline.content_processors.assemble_prompt_files",
-                return_value="system instruction",
+                side_effect=assemble_prompt,
             ),
             patch(
                 "academic_content_pipeline.content_processors.build_language_instructions",
@@ -163,6 +373,171 @@ class ExtractionCheckpointTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "source-sha256 does not match"):
                 self.run_file(changed, source, root / "other-output")
             self.assertFalse(changed.communicator.calls)
+
+    def test_policy_only_extraction_routes_tags_and_flags_unreviewed_answers(self):
+        class PolicyCommunicator(FakeCommunicator):
+            def generate(self, **kwargs):
+                page = kwargs["contents"].page_range[0]
+                self.calls.append(page)
+                self.system_instructions.append(kwargs["system_instruction"])
+                return (
+                    f'<quiz><question type="multichoice"><name><text>Question {page}</text></name>'
+                    '<questiontext><text>Text</text></questiontext><single>false</single>'
+                    '<answer fraction="100"><text>A</text></answer>'
+                    '<answer fraction="0"><text>B</text></answer>'
+                    '<tags><tag><text>grading-policy:policy-1</text></tag></tags></question></quiz>'
+                )
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source = root / "paper.pdf"
+            source.write_bytes(b"test pdf")
+            profile_path = root / "grading.yaml"
+            profile_path.write_text(json.dumps({
+                "source-sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+                "answer-key": "unreviewed",
+                "sections": {"section": {"mode": "conditional-multiple-choice", "correct": 4,
+                                         "incorrect": -1, "unanswered": 0, "partial": True,
+                                         "partial-per-correct": 1}},
+            }), encoding="utf-8")
+            communicator = PolicyCommunicator()
+            extractor = QuestionPaperExtractor(
+                communicator=communicator, page_check_communicator=FakePageChecker(),
+                ocr_engine=FakeOCR(), batch_size=1, rate_limit_delay=0, grading_profile=profile_path,
+            )
+            result = self.run_file(extractor, source, root / "output")
+            questions = ET.parse(result).getroot().findall("question")
+            self.assertEqual(len(questions), 3)
+            for question in questions:
+                self.assertEqual(question.get("type"), "bsconditional")
+                self.assertIsNone(question.find("idnumber"))
+                self.assertEqual(question.findtext("wrongfraction"), "-0.2500000")
+                self.assertIn("review:required", [node.text for node in question.findall("tags/tag/text")])
+            self.assertTrue(all('grading-policy:policy-1: section="section"' in instruction
+                                for instruction in communicator.system_instructions))
+            resumed = QuestionPaperExtractor(
+                communicator=PolicyCommunicator(), page_check_communicator=FakePageChecker(),
+                ocr_engine=FakeOCR(), batch_size=1, rate_limit_delay=0, grading_profile=profile_path, resume=True,
+            )
+            self.assertEqual(self.run_file(resumed, source, root / "output"), result)
+            self.assertFalse(resumed.communicator.calls)
+
+    def test_markdown_profile_routes_without_yaml_and_structured_profile_takes_precedence(self):
+        class MarkdownCommunicator(FakeCommunicator):
+            def generate(self, **kwargs):
+                self.calls.append(kwargs["contents"].page_range[0])
+                self.system_instructions.append(kwargs["system_instruction"])
+                tags = ["grading-policy:policy-1", "grading-mode:single-choice",
+                        "grading-correct:4", "grading-incorrect:-1", "grading-unanswered:0"]
+                return ('<quiz><question type="multichoice"><name><text>Question</text></name>'
+                        '<questiontext><text>Text</text></questiontext><single>true</single>'
+                        '<answer fraction="100"><text>A</text></answer>'
+                        '<answer fraction="0"><text>B</text></answer><tags>'
+                        + "".join(f"<tag><text>{tag}</text></tag>" for tag in tags)
+                        + '</tags></question></quiz>')
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "paper.pdf"
+            source.write_bytes(b"test pdf")
+            markdown = root / "grading-profile.md"
+            markdown.write_text(
+                "# Profile\n## Scoped marking schemes\n### Scheme 1: All — Section 1\n"
+                "- Questions: all\n- Origin: `paper`\n"
+                "- Marking scheme: Full Marks : +4 if only the correct option is chosen; "
+                "Zero Marks : 0 if unanswered; Negative Marks : -1 in all other cases.\n",
+                encoding="utf-8",
+            )
+            communicator = MarkdownCommunicator()
+            extractor = QuestionPaperExtractor(
+                communicator=communicator, page_check_communicator=FakePageChecker(),
+                ocr_engine=FakeOCR(), batch_size=1, rate_limit_delay=0, use_grading_profile=True,
+            )
+            with patch("academic_content_pipeline.content_processors.ensure_profile", return_value=markdown):
+                result = self.run_file(extractor, source, root / "output")
+                questions = ET.parse(result).getroot().findall("question")
+                self.assertEqual(len(questions), 3)
+                for question in questions:
+                    self.assertEqual(question.findtext("defaultgrade"), "4.0000000")
+                    self.assertEqual(question.findall("answer")[1].get("fraction"), "-25.0000000")
+                    self.assertIsNone(question.find("idnumber"))
+                    self.assertEqual([node.text for node in question.findall("tags/tag/text")],
+                                     ["grading-policy:policy-1", "review:required"])
+                self.assertIn("Grading policy tags from the Markdown profile", communicator.system_instructions[0])
+                manifest = json.loads((root / "output" / "paper_english.extract.json").read_text())
+                self.assertEqual(manifest["configuration"]["markdown_grading_contract_version"], 2)
+                resumed = QuestionPaperExtractor(
+                    communicator=MarkdownCommunicator(), page_check_communicator=FakePageChecker(),
+                    ocr_engine=FakeOCR(), batch_size=1, rate_limit_delay=0,
+                    use_grading_profile=True, resume=True,
+                )
+                self.assertEqual(self.run_file(resumed, source, root / "output"), result)
+                self.assertFalse(resumed.communicator.calls)
+                manifest["configuration"]["markdown_grading_contract_version"] = 1
+                (root / "output" / "paper_english.extract.json").write_text(json.dumps(manifest), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "settings differ"):
+                    self.run_file(resumed, source, root / "output")
+
+                yaml = root / "grading.yaml"
+                yaml.write_text(json.dumps({
+                    "source-sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+                    "answer-key": "unreviewed",
+                    "sections": {"section": {"mode": "single-choice", "correct": 2,
+                                             "incorrect": 0, "unanswered": 0}},
+                }), encoding="utf-8")
+                structured = QuestionPaperExtractor(
+                    communicator=MarkdownCommunicator(), page_check_communicator=FakePageChecker(),
+                    ocr_engine=FakeOCR(), batch_size=1, rate_limit_delay=0,
+                    use_grading_profile=True, grading_profile=yaml,
+                )
+                output = self.run_file(structured, source, root / "structured")
+                self.assertEqual(ET.parse(output).getroot().find("question").findtext("defaultgrade"), "2.0000000")
+                self.assertNotIn("Grading policy tags from the Markdown profile",
+                                 structured.communicator.system_instructions[0])
+
+    def test_reviewed_extraction_distinguishes_repeated_question_numbers_by_source_tag(self):
+        class ReviewedCommunicator(FakeCommunicator):
+            def generate(self, **kwargs):
+                page = kwargs["contents"].page_range[0]
+                subject = ["physics", "chemistry", "mathematics"][page - 1]
+                self.calls.append(page)
+                self.system_instructions.append(kwargs["system_instruction"])
+                return (
+                    f'<quiz><question type="multichoice"><name><text>{subject} Q5</text></name>'
+                    '<questiontext><text>Text</text></questiontext><single>false</single>'
+                    '<answer fraction="100"><text>A</text></answer>'
+                    '<answer fraction="0"><text>B</text></answer>'
+                    f'<tags><tag><text>source-question:{subject}:5</text></tag>'
+                    '<tag><text>grading-policy:policy-1</text></tag></tags></question></quiz>'
+                )
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source = root / "paper.pdf"
+            source.write_bytes(b"test pdf")
+            profile_path = root / "grading.yaml"
+            profile_path.write_text(json.dumps({
+                "source-sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+                "sections": {"section": {"mode": "conditional-multiple-choice", "correct": 4,
+                                         "incorrect": -1, "unanswered": 0, "partial": True,
+                                         "partial-per-correct": 1}},
+                "questions": {f"{subject}:5": {"section": "section", "correct-options": [2]}
+                              for subject in ("physics", "chemistry", "mathematics")},
+            }), encoding="utf-8")
+            communicator = ReviewedCommunicator()
+            extractor = QuestionPaperExtractor(
+                communicator=communicator, page_check_communicator=FakePageChecker(),
+                ocr_engine=FakeOCR(), batch_size=1, rate_limit_delay=0, grading_profile=profile_path,
+            )
+            result = self.run_file(extractor, source, root / "output")
+            questions = ET.parse(result).getroot().findall("question")
+            self.assertEqual(len(questions), 3)
+            for question in questions:
+                self.assertEqual(question.get("type"), "bsconditional")
+                self.assertIsNone(question.find("idnumber"))
+                self.assertEqual([a.get("fraction") for a in question.findall("answer")],
+                                 ["0.0000000", "100.0000000"])
+            self.assertTrue(all("source-question:KEY" in text for text in communicator.system_instructions))
 
     def test_profiled_force_keeps_old_output_on_extraction_failure(self):
         class FailingCommunicator(FakeCommunicator):
@@ -633,7 +1008,65 @@ class ExtractionCheckpointTests(unittest.TestCase):
             self.assertEqual(manifest["batches"][1]["status"], "completed")
             self.assertEqual(manifest["batches"][1]["question_count"], 0)
 
-    def test_invalid_batch_keeps_questions_from_completed_batches(self):
+    def test_invalid_xml_retries_original_batch_without_syntax_repair(self):
+        invalid_responses = [
+            "No complete questions found.",
+            '<quiz><question type="multichoice"><name><text>Q & A</text></name>'
+            '<answer fraction="100"><text>A</text></answer></question></quiz>',
+        ]
+
+        class RetryCommunicator(FakeCommunicator):
+            def __init__(self):
+                super().__init__()
+                self.requests = []
+
+            def generate(self, **kwargs):
+                self.requests.append(kwargs)
+                response = super().generate(**kwargs)
+                if self.calls[-1] == (2, 2):
+                    attempt = self.calls.count((2, 2))
+                    if attempt <= len(invalid_responses):
+                        return invalid_responses[attempt - 1]
+                return response
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "paper.pdf"
+            source.write_bytes(b"test pdf")
+            output = root / "output"
+            communicator = RetryCommunicator()
+            extractor = self.make_extractor(communicator)
+            image = root / "diagram.png"
+            image.write_bytes(b"diagram data")
+            extractor.ocr_engine.pages[1].images = {"diagram": image}
+
+            with patch("academic_content_pipeline.content_processors._repair_malformed_xml") as repair:
+                result = self.run_file(extractor, source, output)
+
+            repair.assert_not_called()
+            self.assertEqual(
+                communicator.calls,
+                [(1, 1), (2, 2), (2, 2), (2, 2), (3, 3)],
+            )
+            initial_request = communicator.requests[1]
+            for retry in communicator.requests[2:4]:
+                self.assertEqual(retry["system_instruction"], initial_request["system_instruction"])
+                self.assertTrue(retry["contents"].text.startswith(initial_request["contents"].text))
+                self.assertIn("previous response failed XML validation", retry["contents"].text)
+                self.assertEqual(retry["contents"].images, initial_request["contents"].images)
+            self.assertEqual(initial_request["contents"].images[0].source, image)
+            self.assertEqual(len(ET.parse(result).getroot().findall("question")), 3)
+            manifest = json.loads((output / "paper_english.extract.json").read_text())
+            self.assertEqual(manifest["batches"][1]["attempt_count"], 3)
+            self.assertEqual(manifest["batches"][1]["status"], "completed")
+            self.assertIsNone(manifest["batches"][1]["error"])
+            failed_responses = list(output.rglob("pages_2_2_failed_*.xml"))
+            self.assertCountEqual(
+                [path.read_text() for path in failed_responses],
+                invalid_responses,
+            )
+
+    def test_invalid_batch_stops_after_three_attempts_and_can_resume(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
             pdf_path = root / "paper.pdf"
@@ -641,7 +1074,7 @@ class ExtractionCheckpointTests(unittest.TestCase):
             output_dir = root / "output"
             communicator = FakeCommunicator(invalid_pages={2})
 
-            with self.assertRaisesRegex(ValueError, "no valid Moodle quiz"):
+            with self.assertRaisesRegex(ValueError, "after 3 validation attempts.*no valid Moodle quiz"):
                 self.run_file(
                     self.make_extractor(communicator),
                     pdf_path,
@@ -660,6 +1093,117 @@ class ExtractionCheckpointTests(unittest.TestCase):
             )
             self.assertEqual(manifest["batches"][0]["status"], "completed")
             self.assertEqual(manifest["batches"][1]["status"], "failed")
+            self.assertEqual(manifest["batches"][1]["attempt_count"], 3)
+            self.assertEqual(communicator.calls, [(1, 1), (2, 2), (2, 2), (2, 2)])
+
+            resumed = FakeCommunicator()
+            result = self.run_file(
+                self.make_extractor(resumed, resume=True), pdf_path, output_dir,
+            )
+            self.assertEqual(resumed.calls, [(2, 2), (3, 3)])
+            self.assertEqual(len(ET.parse(result).getroot().findall("question")), 3)
+
+    def test_resume_retries_invalid_saved_response_without_syntax_repair(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "paper.pdf"
+            source.write_bytes(b"test pdf")
+            output = root / "output"
+            with self.assertRaisesRegex(ValueError, "after 3 validation attempts"):
+                self.run_file(
+                    self.make_extractor(FakeCommunicator(invalid_pages={2})),
+                    source, output,
+                )
+            manifest_path = output / "paper_english.extract.json"
+            manifest = json.loads(manifest_path.read_text())
+            manifest["batches"][1]["status"] = "in_progress"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            communicator = FakeCommunicator()
+
+            result = self.run_file(
+                self.make_extractor(communicator, resume=True), source, output,
+            )
+
+            self.assertEqual(communicator.calls, [(2, 2), (3, 3)])
+            self.assertEqual(len(ET.parse(result).getroot().findall("question")), 3)
+            manifest = json.loads(manifest_path.read_text())
+            self.assertEqual(manifest["batches"][1]["attempt_count"], 4)
+
+    def test_resume_repairs_failed_batch_without_reextracting_completed_pages(self):
+        malformed = (
+            '<quiz><question type="multichoice"><name><text>Q & A</text></name>'
+            '<answer fraction="100"><text>A</text></answer></question></quiz>'
+        )
+        corrected = malformed.replace("Q & A", "Q &amp; A")
+
+        class RepairCommunicator(FakeCommunicator):
+            def generate(self, **kwargs):
+                if kwargs.get("purpose", "").startswith("repair malformed XML"):
+                    self.calls.append(kwargs["contents"].text)
+                    return corrected
+                page = kwargs["contents"].page_range[0]
+                if page == 2:
+                    self.calls.append((page, page))
+                    return malformed
+                return super().generate(**kwargs)
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source = root / "paper.pdf"
+            source.write_bytes(b"test pdf")
+            output = root / "out"
+            initial = RepairCommunicator()
+            with self.assertRaisesRegex(ValueError, "Invalid extraction response"):
+                self.run_file(self.make_extractor(initial), source, output)
+            resumed = RepairCommunicator()
+            extractor = self.make_extractor(resumed, resume=True)
+            extractor.repair_invalid_xml = True
+            result = self.run_file(extractor, source, output)
+            self.assertIn(malformed, resumed.calls[0])
+            self.assertEqual(resumed.calls[1:], [(3, 3)])
+            self.assertEqual(len(ET.parse(result).getroot().findall("question")), 3)
+            self.assertEqual(len(list(output.rglob("*_repair_*"))), 2)
+
+    def test_failed_syntax_repair_leaves_batch_failed_and_original_saved(self):
+        malformed = '<quiz><question type="multichoice"><name>Bad & text</name></question></quiz>'
+
+        class FailedRepair(FakeCommunicator):
+            def generate(self, **kwargs):
+                return malformed
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source = root / "paper.pdf"
+            source.write_bytes(b"test pdf")
+            extractor = self.make_extractor(FailedRepair())
+            extractor.repair_invalid_xml = True
+            with self.assertRaisesRegex(ValueError, "Invalid extraction response"):
+                self.run_file(extractor, source, root / "out")
+            manifest = json.loads((root / "out" / "paper_english.extract.json").read_text())
+            self.assertEqual(manifest["batches"][0]["status"], "failed")
+            originals = list((root / "out").rglob("*_repair_*_original.txt"))
+            self.assertEqual(originals[0].read_text(), malformed)
+
+    def test_non_xml_extraction_response_is_not_sent_for_syntax_repair(self):
+        class InvalidResponse(FakeCommunicator):
+            def generate(self, **kwargs):
+                self.calls.append(kwargs)
+                return "No & questions found."
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source = root / "paper.pdf"
+            source.write_bytes(b"test pdf")
+            communicator = InvalidResponse()
+            extractor = self.make_extractor(communicator)
+            extractor.repair_invalid_xml = True
+            with self.assertRaisesRegex(ValueError, "no valid Moodle quiz"):
+                self.run_file(extractor, source, root / "out")
+            self.assertEqual(len(communicator.calls), 3)
+            self.assertTrue(all(
+                call["purpose"].startswith("extract questions")
+                for call in communicator.calls
+            ))
 
     def test_resume_refuses_legacy_xml_without_manifest(self):
         with tempfile.TemporaryDirectory() as temporary_directory:

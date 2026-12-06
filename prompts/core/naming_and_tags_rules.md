@@ -47,6 +47,14 @@ Construct the question name dynamically using **ONLY** the available metadata to
   - media
   - multiconcept
   - grading-policy
+  - grading-mode
+  - grading-correct
+  - grading-incorrect
+  - grading-unanswered
+  - grading-partial-per-correct
+  - source-question
+  - grading
+  - review
 
 ## Mandatory Standard Tag (`standard`)
 - Every question MUST include a `standard` tag representing the target exams.
@@ -56,8 +64,9 @@ Construct the question name dynamically using **ONLY** the available metadata to
 
 ## Mandatory Tag Formatting Laws
 - **CRITICAL:** EVERY single tag MUST follow the `key:value` format.
-- Use lowercase kebab-case for each key and value separately: lowercase words
-  and numbers separated by single hyphens, with no underscores or spaces.
+- Use lowercase kebab-case for each key and value separately, except for the
+  grading numbers and source identity specified below: lowercase words and
+  numbers separated by single hyphens, with no underscores or spaces.
   Keep the colon separating the key from the value. A single word or number is
   valid, e.g. `subject:physics`, `year:2026`, or `lang:en`.
 - **FORBIDDEN:** NEVER output raw values like `jee-main` or `mathematics`. You MUST output `standard:jee-main` and `subject:mathematics`.
@@ -71,6 +80,20 @@ Construct the question name dynamically using **ONLY** the available metadata to
   contract rather than inferred from the source. Retain exactly one assigned
   `grading-policy:policy-N` tag when a grading contract is supplied. Do not invent
   policy IDs or add this tag to extraction unless explicitly requested.
+- For Markdown-driven XML extraction, when explicitly requested by the grading
+  instructions, emit `grading-mode`, `grading-correct`, `grading-incorrect`,
+  and `grading-unanswered`, plus `grading-partial-per-correct` for conditional
+  multiple-choice. Use the exact mode and marks supported by the matching scheme;
+  numeric values are signed or unsigned decimal numbers, e.g.
+  `grading-incorrect:-1` or `grading-partial-per-correct:0.5`, not fractions.
+  If the scheme or its assignment is unclear, follow the grading instructions
+  to flag it unsupported rather than inventing tags.
+- For reviewed-key extraction, emit `source-question:KEY` only when explicitly
+  requested by the grading contract. Copy KEY exactly from the contract,
+  including any additional colon, e.g. `source-question:physics:5`.
+- For unresolved extracted questions, emit `review:required`; also emit
+  `grading:unsupported` when the known source rule cannot be represented.
+  Follow the Moodle XML extraction rules for review and placeholders.
 - Enum normalization:
   - difficulty: `easy` | `medium` | `hard`
   - calculation: `light` | `moderate` | `heavy`

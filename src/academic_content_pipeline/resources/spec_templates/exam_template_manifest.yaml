@@ -71,7 +71,7 @@ exams:
     papers:
       - id: mathematics
         spec: wbjee/mathematics.template.yaml
-        reference_paper: ../../../../../../question-papers-vault/wbjee/2023/2024010974.pdf
+        reference_paper: ../../../../../../question-papers-vault/previous-year-question-bank/wbjee/2023/2024010974.pdf
       - id: physics_chemistry
         spec: wbjee/physics_chemistry.template.yaml
-        reference_paper: ../../../../../../question-papers-vault/wbjee/2023/2024010970.pdf
+        reference_paper: ../../../../../../question-papers-vault/previous-year-question-bank/wbjee/2023/2024010970.pdf

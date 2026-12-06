@@ -188,6 +188,102 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
             self.assertEqual(len(calls), 2)
             self.assertEqual(result.suffix, ".xml")
 
+    def test_dynamic_generation_accepts_an_empty_quiz_when_no_questions_fit(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source = root / "chapter.md"
+            source.write_text("# Chapter", encoding="utf-8")
+            calls = []
+
+            def generate(**kwargs):
+                calls.append(kwargs)
+                return "<quiz></quiz>"
+
+            output = QuestionGenerator(
+                communicator=SimpleNamespace(generate=generate),
+                ocr_engine=object(),
+                source_root=root,
+            ).process_file(source, root / "output")
+
+            self.assertEqual(len(calls), 1)
+            quiz = ET.parse(output).getroot()
+            self.assertEqual(quiz.tag, "quiz")
+            self.assertEqual(
+                sum(question.get("type") != "category" for question in quiz.findall("question")),
+                0,
+            )
+
+    def test_exact_generation_retries_an_empty_quiz(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source = root / "chapter.md"
+            source.write_text("# Chapter", encoding="utf-8")
+            spec = root / "spec.yaml"
+            spec.write_text(
+                "total_questions: 1\n"
+                "question_types:\n  mode: exact\n  types:\n"
+                "  - type: conceptual-mcq\n    count: 1\n",
+                encoding="utf-8",
+            )
+            question = (
+                '<quiz><question type="multichoice"><name><text>One</text></name>'
+                '<questiontext><text>Question</text></questiontext>'
+                '<answer fraction="100"><text>A</text></answer></question></quiz>'
+            )
+            responses = iter(["<quiz></quiz>", question])
+            calls = []
+
+            def generate(**kwargs):
+                calls.append(kwargs)
+                return next(responses)
+
+            output = QuestionGenerator(
+                communicator=SimpleNamespace(generate=generate),
+                ocr_engine=object(),
+                spec_path=spec,
+                source_root=root,
+            ).process_file(source, root / "output")
+
+            self.assertEqual(len(calls), 2)
+            self.assertIn("Moodle XML contains no questions", calls[1]["contents"].text)
+            quiz = ET.parse(output).getroot()
+            self.assertEqual(
+                sum(question.get("type") != "category" for question in quiz.findall("question")),
+                1,
+            )
+
+    def test_syntax_repair_preserves_parseable_questions_or_regenerates(self):
+        question = '<question type="multichoice"><name><text>One</text></name></question>'
+        broken = '<question type="multichoice"><name><text>Broken & text</text></name></question>'
+        malformed = f"<quiz>{question}{broken}</quiz>"
+        corrected = malformed.replace("Broken & text", "Broken &amp; text")
+        for repair, expected_calls in (
+            (corrected, 2),
+            (corrected.replace("One", "Changed"), 3),
+            (corrected.replace(question, ""), 3),
+        ):
+            with self.subTest(repair=repair), tempfile.TemporaryDirectory() as temporary_directory:
+                root = Path(temporary_directory)
+                source = root / "chapter.md"
+                source.write_text("# Chapter", encoding="utf-8")
+                responses = iter([malformed, repair, corrected])
+                calls = []
+
+                def generate(**kwargs):
+                    calls.append(kwargs)
+                    return next(responses)
+
+                output = QuestionGenerator(
+                    communicator=SimpleNamespace(generate=generate),
+                    ocr_engine=object(), source_root=root, repair_invalid_xml=True,
+                ).process_file(source, root / "output")
+                self.assertEqual(len(calls), expected_calls)
+                self.assertIn(malformed, calls[1]["contents"].text)
+                self.assertIn("XML parser error:", calls[1]["contents"].text)
+                self.assertEqual(ET.parse(output).getroot().find(".//name/text").text, "One")
+                artifacts = list((root / "output" / ".failed").glob("*_repair_*"))
+                self.assertEqual(len(artifacts), 2)
+
     def test_separate_generation_retries_wrong_question_count(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
@@ -209,10 +305,11 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
             paths = QuestionGenerator(
                 communicator=SimpleNamespace(generate=generate),
                 ocr_engine=object(), spec_path=spec, separate_by_question_type=True,
-                source_root=root,
+                source_root=root, repair_invalid_xml=True,
             ).process_file(source, root / "output")
             self.assertEqual(len(calls), 2)
             self.assertIn("expected exactly 2", calls[1]["contents"].text)
+            self.assertNotIn("repair malformed XML", calls[1]["purpose"])
             quiz = ET.parse(next(path for path in paths if path.suffix == ".xml")).getroot()
             self.assertEqual(sum(question.get("type") != "category" for question in quiz), 2)
 
@@ -950,18 +1047,180 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
                 self.assertIn("--adaptive-spec-manifest", fallback_command)
                 self.assertNotIn(str(missing_spec), fallback_command)
 
-    def test_non_chapter_inputs_keep_the_mirrored_parent_directory(self):
+    def test_descriptive_inputs_get_a_dedicated_output_directory(self):
         source_root = Path("source")
         input_path = source_root / "neet_ug" / "papers" / "neet_2024.pdf"
 
         self.assertEqual(
-            Path("output") / "neet_ug" / "papers",
+            Path("output") / "neet_ug" / "papers" / "neet_2024",
             build_output_dir(source_root, input_path, Path("output")),
         )
 
+    def test_yaml_chapter_uses_same_work_directory_as_tutorial(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source_root = root / "wbjee"
+            source = source_root / "class11" / "chemistry" / "chemical-bonding.yaml"
+            source.parent.mkdir(parents=True)
+            source.write_text(
+                "schema_version: 1\ndocument_type: chapter-syllabus\nid: chemical-bonding\n"
+                "title: Chemical Bonding\nplaceholder: false\ntopics:\n- title: Bonding\n",
+                encoding="utf-8",
+            )
+            output_root = root / "output"
+            with patch("run_path_mirrored_question_generation.execute_command", return_value=0) as execute:
+                self.assertEqual(question_batch_main([
+                    "--source-root", str(source_root), "--output-root", str(output_root),
+                ]), 0)
+            command = execute.call_args.args[0]
+            output_dir = output_root / "class11" / "chemistry" / "chemical-bonding"
+            self.assertEqual(str(output_dir), command[command.index("--output-dir") + 1])
+            self.assertIn("--output-dir-is-work-dir", command)
+
+            generator = QuestionGenerator(
+                communicator=SimpleNamespace(generate=lambda **kwargs: (
+                    '<quiz><question type="multichoice"><name><text>One</text></name></question></quiz>'
+                )),
+                ocr_engine=object(), languages=["english"], standards="wbjee",
+            )
+            result = generator.process_file(source, output_dir, output_dir_is_work_dir=True)
+            self.assertEqual(output_dir / "chemical-bonding_wbjee_english.xml", result)
+            self.assertTrue(result.is_file())
+            self.assertFalse((output_dir / "chemical-bonding").exists())
+
+    def test_legacy_question_outputs_are_reused_and_conflicts_are_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source_root = root / "wbjee"
+            source = source_root / "class11" / "chemistry" / "chapter.md"
+            source.parent.mkdir(parents=True)
+            source.write_text("# Chapter", encoding="utf-8")
+            output_root = root / "output"
+            legacy = output_root / "class11" / "chemistry"
+            legacy.mkdir(parents=True)
+            category = build_category_path(None, source_root, source, ["english"])
+            xml = (
+                f'<quiz><question type="category"><category><text>{category}</text></category></question>'
+                '<question type="multichoice"><name><text>One</text></name></question></quiz>'
+            )
+            (legacy / "chapter_wbjee_english.xml").write_text(xml, encoding="utf-8")
+            args = ["--source-root", str(source_root), "--output-root", str(output_root)]
+            with patch("run_path_mirrored_question_generation.execute_command") as execute:
+                self.assertEqual(question_batch_main(args), 0)
+                execute.assert_not_called()
+                with self.assertRaisesRegex(ValueError, "old location"):
+                    question_batch_main([*args, "--force"])
+                chapter = legacy / "chapter"
+                chapter.mkdir()
+                (chapter / "chapter_wbjee_english.xml").write_text(xml, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "both"):
+                    question_batch_main(args)
+
+    def test_old_incomplete_adaptive_checkpoint_resumes_in_original_directory(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source_root = root / "source"
+            source = source_root / "wbjee" / "class11" / "chemistry" / "chapter.md"
+            source.parent.mkdir(parents=True)
+            source.write_text("# Chapter", encoding="utf-8")
+            legacy = root / "output" / "wbjee" / "class11" / "chemistry"
+            legacy.mkdir(parents=True)
+            spec = "exam_name: WBJEE\nquestion_types:\n  mode: adaptive\n"
+            manifest = legacy / "chapter_wbjee_english_question_types.json"
+            manifest.write_text(json.dumps({
+                "status": "in_progress", "languages": ["english"], "translate_to": [],
+                "spec": {"format": "yaml", "content": spec},
+            }), encoding="utf-8")
+            with patch("run_path_mirrored_question_generation.execute_command", return_value=0) as execute:
+                self.assertEqual(question_batch_main([
+                    "--source-root", str(source_root), "--output-root", str(root / "output"),
+                    "--separate-by-question-type",
+                ]), 0)
+            command = execute.call_args.args[0]
+            self.assertEqual(str(legacy), command[command.index("--output-dir") + 1])
+            self.assertIn(str(manifest), command)
+            self.assertNotIn("--output-dir-is-work-dir", command)
+
+    def test_old_exact_type_chunks_resume_in_original_directory(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source_root = root / "wbjee"
+            source = source_root / "class11" / "chemistry" / "chapter.md"
+            source.parent.mkdir(parents=True)
+            source.write_text("# Chapter", encoding="utf-8")
+            legacy = root / "output" / "class11" / "chemistry"
+            (legacy / ".question_type_chunks" / "chapter_wbjee_english_conceptual_mcq").mkdir(parents=True)
+            spec = root / "spec.yaml"
+            spec.write_text(
+                "exam_name: WBJEE\nquestion_types:\n  mode: exact\n"
+                "  types:\n  - type: conceptual-mcq\n    count: 1\n",
+                encoding="utf-8",
+            )
+            with patch("run_path_mirrored_question_generation.execute_command", return_value=0) as execute:
+                self.assertEqual(question_batch_main([
+                    "--source-root", str(source_root), "--output-root", str(root / "output"),
+                    "--spec", str(spec), "--separate-by-question-type",
+                ]), 0)
+            command = execute.call_args.args[0]
+            self.assertEqual(str(legacy), command[command.index("--output-dir") + 1])
+            self.assertNotIn("--output-dir-is-work-dir", command)
+
+    def test_question_pdf_cannot_overwrite_tutorial_pdf(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source = root / "chapter.md"
+            source.write_text("# Chapter", encoding="utf-8")
+            output = root / "out" / "chapter"
+            output.mkdir(parents=True)
+            tutorial = output / "chapter_wbjee_english.pdf"
+            tutorial.write_bytes(b"tutorial")
+            generator = QuestionGenerator(
+                communicator=SimpleNamespace(generate=lambda **kwargs: "<html>Questions</html>"),
+                ocr_engine=object(), output_format="pdf", standards="wbjee",
+            )
+
+            def render(raw, directory, stem, image_map):
+                result = directory / f"{stem}.pdf"
+                result.write_bytes(b"questions")
+                return result
+
+            with patch.object(generator.renderer, "render", side_effect=render):
+                result = generator.process_file(source, output, output_dir_is_work_dir=True)
+            self.assertEqual(output / "chapter_wbjee_english_questions.pdf", result)
+            self.assertEqual(b"tutorial", tutorial.read_bytes())
+
+    def test_existing_question_pdf_reuse_and_ambiguous_old_pdf(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source_root = root / "wbjee"
+            source = source_root / "class11" / "chemistry" / "chapter.md"
+            source.parent.mkdir(parents=True)
+            source.write_text("# Chapter", encoding="utf-8")
+            output_root = root / "output"
+            chapter = output_root / "class11" / "chemistry" / "chapter"
+            chapter.mkdir(parents=True)
+            old_pdf = chapter / "chapter_wbjee_english.pdf"
+            old_pdf.write_bytes(b"old")
+            args = ["--source-root", str(source_root), "--output-root", str(output_root),
+                    "--output-format", "pdf"]
+            with patch("run_path_mirrored_question_generation.execute_command") as execute:
+                with self.assertRaisesRegex(ValueError, "may be an older question output"):
+                    question_batch_main(args)
+                prompts = chapter / ".tmp" / "prompts"
+                prompts.mkdir(parents=True)
+                (prompts / "chapter_wbjee_english_tutorial_prompt.md").write_text("tutorial", encoding="utf-8")
+                execute.return_value = 0
+                self.assertEqual(question_batch_main(args), 0)
+                self.assertIn("--output-dir-is-work-dir", execute.call_args.args[0])
+                execute.reset_mock()
+                (chapter / "chapter_wbjee_english_questions.pdf").write_bytes(b"questions")
+                self.assertEqual(question_batch_main(args), 0)
+                execute.assert_not_called()
+                self.assertEqual(b"old", old_pdf.read_bytes())
+
     def test_mirrored_question_generation_reuses_existing_ocr_cache(self):
         xml = '<quiz><question type="multichoice"><name><text>One</text></name></question></quiz>'
-        for stem, dedicated_output in (("kebo101", True), ("chapter_notes", False)):
+        for stem in ("kebo101", "chapter_notes"):
             with self.subTest(stem=stem), tempfile.TemporaryDirectory() as temporary_directory:
                 root = Path(temporary_directory)
                 source_root = root / "source"
@@ -969,10 +1228,8 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
                 source.parent.mkdir(parents=True)
                 source.write_bytes(b"PDF fixture; live OCR must not run")
                 output_root = root / "output"
-                output = output_root / "books"
-                if dedicated_output:
-                    output /= stem
-                work_dir = output if dedicated_output else output / stem
+                output = output_root / "books" / stem
+                work_dir = output
                 cache_dir = work_dir / "ocr" / "cache"
                 with patch("academic_content_pipeline.mistral_ocr.Mistral"):
                     ocr = MistralOCREngine(api_key="test")
@@ -1159,6 +1416,10 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
                 self.assertEqual(execute.call_count, 1)
                 self.assertIn("--generate-pdf", execute.call_args.args[0])
 
+            with patch("run_path_mirrored_tutorial.execute_command", return_value=0) as execute:
+                self.assertEqual(tutorial_batch_main(args + ["--force", "--review-tutorial"]), 0)
+                self.assertIn("--review-tutorial", execute.call_args.args[0])
+
             (output_parent / "kebo101" / "kebo101_neet_ug_english.pdf").write_bytes(b"pdf")
             with patch("run_path_mirrored_tutorial.execute_command", return_value=0) as execute:
                 self.assertEqual(tutorial_batch_main(args + ["--generate-pdf"]), 0)
@@ -1201,8 +1462,8 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
             root = Path(temporary_directory)
             source = root / "chapter.md"
             source.write_text("Chapter concepts", encoding="utf-8")
-            for generate_pdf in (False, True):
-                with self.subTest(generate_pdf=generate_pdf):
+            for generate_pdf, review in ((False, False), (True, True)):
+                with self.subTest(generate_pdf=generate_pdf, review=review):
                     argv = [
                         "pipeline",
                         "context",
@@ -1214,6 +1475,8 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
                     ]
                     if generate_pdf:
                         argv.append("--generate-pdf")
+                    if review:
+                        argv.append("--review-tutorial")
                     with patch("sys.argv", argv), \
                          patch.dict("os.environ", {"GEMINI_API_KEY": "test", "MISTRAL_API_KEY": "test"}), \
                          patch("academic_content_pipeline.unified_pipeline.setup_logger"), \
@@ -1226,6 +1489,7 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
                         generator_class.call_args.kwargs["generate_pdf"],
                         generate_pdf,
                     )
+                    self.assertEqual(generator_class.call_args.kwargs["review_tutorial"], review)
 
     def test_tutorial_batch_render_pdf_keeps_output_beside_html(self):
         with tempfile.TemporaryDirectory() as temporary_directory:

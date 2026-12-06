@@ -14,6 +14,9 @@ from academic_content_pipeline.chapter_sources import (
     chapter_metadata, is_chapter_source, load_chapter_text, load_syllabus, record_chapter_outputs,
 )
 from academic_content_pipeline.chapter_index import build_index, main as index_main
+from academic_content_pipeline.tutorial_quality import (
+    tutorial_guidance, validate_syllabus_html, validate_tutorial_math_html,
+)
 
 
 SYLLABUS = """schema_version: 1
@@ -26,6 +29,26 @@ topics:
   - title: Units
     subtopics: [SI units]
 """
+
+
+def tutorial_html(languages=("english",), item_count=1):
+    blocks = []
+    for language in languages:
+        def block(kind, identifier, content, items=""):
+            return (f'<section data-tutorial-kind="{kind}" data-tutorial-id="{identifier}" '
+                    f'data-tutorial-language="{language}"{items}>{content}</section>')
+        for index in range(item_count):
+            blocks.append(block("concept", f"c{index}", "Concept", f' data-syllabus-items="{index + 1}"'))
+        for index in range(6):
+            blocks.append(block("example", f"e{index}", "Worked example"))
+        for index in range(max(15, item_count)):
+            blocks.append(block(
+                "question", f"q{index}",
+                '<p>Question</p><p data-tutorial-part="answer">A</p>'
+                '<p data-tutorial-part="solution">Reasoning</p>',
+                f' data-syllabus-items="{index % item_count + 1}"',
+            ))
+    return "<!DOCTYPE html><html><head></head><body>" + "".join(blocks) + "</body></html>"
 
 
 class ChapterSourceTests(unittest.TestCase):
@@ -95,6 +118,27 @@ class ChapterSourceTests(unittest.TestCase):
             self.assertEqual("ready", chapter["variants"][0]["status"])
             self.assertEqual(1, chapter["variants"][0]["question_count"])
             self.assertNotIn(str(Path(temp)), json.dumps(first))
+
+    def test_index_reads_question_files_from_chapter_directory(self):
+        with tempfile.TemporaryDirectory() as temp:
+            sources, artifacts, source, manifest = self.fixture(Path(temp))
+            chapter_dir = manifest.parent / source.stem
+            chapter_dir.mkdir()
+            for path in list(manifest.parent.glob("unit_jee_main_english*")):
+                path.rename(chapter_dir / path.name)
+            variant = build_index(sources, artifacts, [["english"]])["chapters"][0]["variants"][0]
+            self.assertEqual("ready", variant["status"])
+            self.assertEqual(1, variant["question_count"])
+            self.assertIn("/unit/", variant["question_files"][0]["path"])
+
+    def test_index_reports_duplicate_question_manifests_across_layouts(self):
+        with tempfile.TemporaryDirectory() as temp:
+            sources, artifacts, source, manifest = self.fixture(Path(temp))
+            chapter_dir = manifest.parent / source.stem
+            chapter_dir.mkdir()
+            (chapter_dir / manifest.name).write_bytes(manifest.read_bytes())
+            variant = build_index(sources, artifacts, [["english"]])["chapters"][0]["variants"][0]
+            self.assertIn(f"ambiguous-artifact:{manifest.name}", variant["issues"])
 
     def test_missing_planned_questions_and_stale_sources_are_explicit(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -166,6 +210,33 @@ class ChapterSourceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Invalid chapter order"):
                 build_index(sources, artifacts, [["english"]])
 
+    def test_syllabus_without_order_uses_manifest_or_reports_missing_order(self):
+        with tempfile.TemporaryDirectory() as temp:
+            sources, artifacts, source, _ = self.fixture(Path(temp))
+            source.write_text(SYLLABUS.replace("order: 1\n", ""), encoding="utf-8")
+            text = load_chapter_text(source)
+            self.assertIsNone(chapter_metadata(source, text)["order"])
+            chapter = build_index(sources, artifacts, [["english"]])["chapters"][0]
+            self.assertIsNone(chapter["order"])
+            self.assertIn("missing-chapter-order", chapter["issues"])
+
+            manifest = source.parent / "chapter-order.yaml"
+            manifest.write_text(
+                "schema_version: 1\ndocument_type: chapter-order\nchapters: [stable-unit]\n",
+                encoding="utf-8")
+            chapter = build_index(sources, artifacts, [["english"]])["chapters"][0]
+            self.assertEqual(1, chapter["order"])
+            self.assertNotIn("missing-chapter-order", chapter["issues"])
+
+    def test_invalid_optional_order_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "chapter.yaml"
+            for value in ("0", "null", "true", "'1'"):
+                with self.subTest(value=value):
+                    path.write_text(SYLLABUS.replace("order: 1", f"order: {value}"), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "metadata"):
+                        load_syllabus(path)
+
     def test_changed_question_xml_checksum_prevents_readiness(self):
         with tempfile.TemporaryDirectory() as temp:
             sources, artifacts, source, manifest = self.fixture(Path(temp))
@@ -234,7 +305,9 @@ class ChapterSourceTests(unittest.TestCase):
 
                 def generate(**kwargs):
                     requests.append(kwargs)
-                    return "<quiz />"
+                    if generator_type is TutorialGenerator:
+                        return tutorial_html()
+                    return '<quiz><question type="multichoice"><name><text>One</text></name></question></quiz>'
 
                 generator = generator_type(communicator=SimpleNamespace(generate=generate),
                                            ocr_engine=object(), languages=["english"])
@@ -257,7 +330,7 @@ class ChapterSourceTests(unittest.TestCase):
             source = root / "unit.yaml"
             source.write_text(SYLLABUS, encoding="utf-8")
             generator = TutorialGenerator(
-                communicator=SimpleNamespace(generate=lambda **kwargs: "<html>Tutorial</html>"),
+                communicator=SimpleNamespace(generate=lambda **kwargs: tutorial_html()),
                 ocr_engine=object(), languages=["english"], generate_pdf=True,
             )
 
@@ -271,6 +344,326 @@ class ChapterSourceTests(unittest.TestCase):
             pdf_metadata = json.loads(output.with_name(output.name + ".source.json").read_text())
             html = output.with_suffix(".html")
             self.assertEqual(pdf_metadata, json.loads(html.with_name(html.name + ".source.json").read_text()))
+
+    def test_tutorial_exam_profiles_and_general_guidance(self):
+        root = Path(__file__).resolve().parents[1] / "prompts/generator"
+        for standard, expected in (("wbjee", "WBJEE"), ("JEE Main", "JEE Main"),
+                                   ("jee-advanced", "JEE Advanced"), ("neet-ug", "NEET UG")):
+            with self.subTest(standard=standard):
+                guidance = tutorial_guidance(root, standard)
+                self.assertIn(f"# {expected} tutorial profile", guidance)
+                self.assertIn("every listed syllabus item", guidance)
+                self.assertIn("do not use generic question formats that conflict", guidance)
+                self.assertIn("# Suggested content order", guidance)
+                self.assertIn("Coverage checklist", guidance)
+                self.assertNotIn("before publication", guidance)
+                self.assertNotIn("subject-expert review", guidance)
+        general = tutorial_guidance(root, "general")
+        self.assertIn("No exam-specific tutorial profile", general)
+        self.assertNotIn("before publication", general)
+
+    def test_exam_calibration_reaches_chapter_question_requests(self):
+        from academic_content_pipeline.content_processors import QuestionGenerator
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "unit.yaml"
+            source.write_text(SYLLABUS, encoding="utf-8")
+            for standard, title in (("jee-advanced", "JEE Advanced"), ("jee_main", "JEE Main"),
+                                    ("wbjee", "WBJEE"), ("neet_ug", "NEET UG")):
+                with self.subTest(standard=standard):
+                    requests = []
+                    generator = QuestionGenerator(
+                        communicator=SimpleNamespace(generate=lambda **kwargs: requests.append(kwargs) or
+                            '<quiz><question type="multichoice"><name><text>One</text></name></question></quiz>'),
+                        ocr_engine=object(), languages=["english"], standards=standard,
+                    )
+                    def render(result, directory, stem, *args, **kwargs):
+                        path = directory / (stem + ".xml")
+                        path.write_text(result, encoding="utf-8")
+                        return path
+                    generator.renderer = SimpleNamespace(render=render)
+                    generator.process_file(source, root / standard)
+                    prompt = requests[0]["system_instruction"]
+                    self.assertIn(f"# {title} tutorial profile", prompt)
+                    self.assertIn(f"Difficulty is relative to {title}", prompt)
+                    self.assertIn("runtime question types, counts and grading contracts take precedence", prompt)
+
+    def test_expanded_exam_tutorial_guidance_reaches_generation(self):
+        from academic_content_pipeline.content_processors import TutorialGenerator
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "unit.yaml"
+            source.write_text(SYLLABUS, encoding="utf-8")
+            for standard, title in (("jee-advanced", "JEE Advanced"), ("jee_main", "JEE Main"),
+                                    ("wbjee", "WBJEE"), ("neet_ug", "NEET UG")):
+                with self.subTest(standard=standard):
+                    requests = []
+                    generator = TutorialGenerator(
+                        communicator=SimpleNamespace(generate=lambda **kwargs: requests.append(kwargs) or
+                            tutorial_html(("english", "bengali"))),
+                        ocr_engine=object(), languages=["english", "bengali"], standards=standard,
+                    )
+                    def render(result, directory, stem, *args, **kwargs):
+                        path = directory / (stem + ".html")
+                        path.write_text(result, encoding="utf-8")
+                        return path
+                    generator.renderer = SimpleNamespace(render_html=render)
+                    generator.process_file(source, root / standard)
+                    prompt = requests[0]["contents"].text
+                    self.assertIn(f"Difficulty is relative to {title}", prompt)
+                    self.assertIn("at least six substantive worked examples and fifteen", prompt)
+                    self.assertIn("at least six distinct examples and fifteen distinct questions per language", prompt)
+
+    def test_chapter_question_exam_spec_selects_profile_and_rejects_conflict(self):
+        from academic_content_pipeline.content_processors import QuestionGenerator
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "unit.yaml"
+            source.write_text(SYLLABUS, encoding="utf-8")
+            spec = root / "spec.yaml"
+            spec.write_text("exam_name: WBJEE\n", encoding="utf-8")
+            requests = []
+            generator = QuestionGenerator(
+                communicator=SimpleNamespace(generate=lambda **kwargs: requests.append(kwargs) or
+                    '<quiz><question type="multichoice"><name><text>One</text></name></question></quiz>'),
+                ocr_engine=object(), languages=["english"], standards="general", spec_path=spec,
+            )
+            def render(result, directory, stem, *args, **kwargs):
+                path = directory / (stem + ".xml")
+                path.write_text(result, encoding="utf-8")
+                return path
+            generator.renderer = SimpleNamespace(render=render)
+            generator.process_file(source, root / "output")
+            self.assertIn("# WBJEE tutorial profile", requests[0]["system_instruction"])
+            self.assertIn("Target Standards: WBJEE", requests[0]["contents"].text)
+            conflict = QuestionGenerator(
+                communicator=SimpleNamespace(generate=lambda **kwargs: self.fail("must not generate")),
+                ocr_engine=object(), languages=["english"], standards="jee-main", spec_path=spec,
+            )
+            with self.assertRaisesRegex(ValueError, "standard conflicts"):
+                conflict.process_file(source, root / "conflict")
+
+    def test_tutorial_html_audit_checks_coverage_answers_and_language_pairs(self):
+        html = tutorial_html(("english", "bengali"))
+        validate_syllabus_html(html, ["Units"], ["english", "bengali"])
+        cases = (
+            (html.replace('data-syllabus-items="1"', 'data-syllabus-items="2"', 1), "Unknown syllabus item"),
+            (html.replace('data-tutorial-part="solution">Reasoning', 'data-tutorial-part="solution">', 1),
+             "Missing solution"),
+            (html.replace('data-tutorial-id="q3" data-tutorial-language="bengali"',
+                          'data-tutorial-id="different" data-tutorial-language="bengali"'),
+             "block IDs or item mappings differ"),
+            (html.replace('data-tutorial-id="e1"', 'data-tutorial-id="e0"', 1), "Duplicate tutorial block"),
+            (html.replace('data-tutorial-id="q14" data-tutorial-language="english"',
+                          'data-tutorial-id="q13" data-tutorial-language="english"'), "fewer than 15 question"),
+            (html.replace('data-tutorial-id="e5" data-tutorial-language="english"',
+                          'data-tutorial-id="e4" data-tutorial-language="english"'), "fewer than 6 example"),
+            (html.replace("</html>", ""), "complete HTML5"),
+        )
+        for invalid, message in cases:
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                validate_syllabus_html(invalid, ["Units"], ["english", "bengali"])
+        with self.assertRaisesRegex(ValueError, "coverage missing items \\[2\\]"):
+            validate_syllabus_html(html, ["Units", "Measurements"], ["english", "bengali"])
+
+    def test_tutorial_math_rejects_translated_text_inside_math_but_not_prose_or_code(self):
+        validate_tutorial_math_html(
+            r"<p>বন্ধন \(x = 2\)</p><script>var label = '\(বাংলা\)';</script>"
+            r"<code>\(বাংলা\)</code>"
+        )
+        for expression in (r"\(\text{বন্ধন} = x\)", r"\[x = \mathrm{हिंदी}\]",
+                           r"\(\text{பிணைப்பு} = x\)",
+                           r"\(\text{&#2476;&#2494;&#2434;&#2482;&#2494;} = x\)"):
+            with self.subTest(expression=expression), self.assertRaisesRegex(ValueError, "translated text"):
+                validate_tutorial_math_html(f"<p>{expression}</p>")
+
+    def test_tutorial_math_reports_each_offending_expression_with_line_number(self):
+        html = (
+            "<html>\n<body>\n"
+            r"<p>\(\mu_{\text{পর্যবেক্ষিত}}\)</p>" "\n"
+            r"<p>\[\text{বন্ধন ক্রম} = x\]</p>" "\n"
+            "</body></html>"
+        )
+        with self.assertRaises(ValueError) as error:
+            validate_tutorial_math_html(html)
+        message = str(error.exception)
+        self.assertIn("2 MathJax expression(s)", message)
+        self.assertIn(r"line 3: \(\mu_{\text{পর্যবেক্ষিত}}\)", message)
+        self.assertIn(r"line 4: \[\text{বন্ধন ক্রম} = x\]", message)
+
+    def test_tutorial_review_saves_findings_and_preserves_failed_responses(self):
+        from academic_content_pipeline.content_processors import TutorialGenerator
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "unit.yaml"
+            source.write_text(SYLLABUS, encoding="utf-8")
+            requests = []
+            responses = [tutorial_html(), '{"findings":[{"location":"q1","issue":"Check reasoning"}]}']
+            def generate(**kwargs):
+                requests.append(kwargs)
+                return responses.pop(0)
+            generator = TutorialGenerator(
+                communicator=SimpleNamespace(generate=generate),
+                languages=["english"], standards="wbjee", review_tutorial=True,
+            )
+            def render(result, directory, stem, *args, **kwargs):
+                path = directory / (stem + ".html")
+                path.write_text(result, encoding="utf-8")
+                return path
+            generator.renderer = SimpleNamespace(render_html=render)
+            output = generator.process_file(source, root / "output")
+            report_path = next((root / "output").rglob("*_tutorial_review_*.json"))
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual(report["findings"][0]["location"], "q1")
+            self.assertEqual(report["draft_sha256"], hashlib.sha256(tutorial_html().encode()).hexdigest())
+            self.assertTrue(output.exists())
+            self.assertTrue(requests[1]["reset_session"])
+            self.assertIn("tutorial_draft", requests[1]["contents"].text)
+            self.assertIn("# WBJEE tutorial profile", requests[1]["system_instruction"])
+            self.assertIn("suitable depth and difficulty", requests[1]["system_instruction"])
+
+            responses.extend([tutorial_html(), '{"findings":[]}'])
+            generator.process_file(source, root / "clean-output")
+            clean_report = next((root / "clean-output").rglob("*_tutorial_review_*.json"))
+            self.assertEqual([], json.loads(clean_report.read_text(encoding="utf-8"))["findings"])
+
+            responses.extend([tutorial_html(), '{"findings":[{"location":"q1"}]}'])
+            generator.renderer = SimpleNamespace(render_html=lambda *args: self.fail("must not render without review"))
+            with self.assertRaisesRegex(ValueError, "Invalid tutorial review findings"):
+                generator.process_file(source, root / "second-output")
+            self.assertEqual(1, len(list((root / "second-output").rglob("*_response.txt"))))
+            self.assertEqual(1, len(list((root / "second-output").rglob("*_draft.html"))))
+
+            responses.extend([tutorial_html(), 'not json'])
+            with self.assertRaisesRegex(ValueError, "Invalid tutorial review JSON"):
+                generator.process_file(source, root / "third-output")
+            self.assertEqual(1, len(list((root / "third-output").rglob("*_response.txt"))))
+
+    def test_invalid_tutorial_math_is_saved_before_rendering_for_markdown(self):
+        from academic_content_pipeline.content_processors import TutorialGenerator
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "chapter.md"
+            source.write_text("# Chapter", encoding="utf-8")
+            generator = TutorialGenerator(
+                communicator=SimpleNamespace(generate=lambda **kwargs: r"<p>\(\text{বাংলা}\)</p>"),
+            )
+            generator.renderer = SimpleNamespace(render_html=lambda *args: self.fail("must not render invalid math"))
+            with self.assertRaisesRegex(ValueError, "translated text"):
+                generator.process_file(source, root / "output")
+            self.assertEqual(1, len(list((root / "output").rglob("*_tutorial_failed_*.html"))))
+
+    def test_multilingual_tutorial_math_is_repaired_before_rendering(self):
+        from academic_content_pipeline.content_processors import TutorialGenerator
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "chapter.md"
+            source.write_text("# Chapter", encoding="utf-8")
+            responses = [
+                r"<p>\(\text{বাংলা}\)</p>",
+                r"<p>বাংলা লেখা: \(\mu\)</p>",
+            ]
+            requests = []
+            def generate(**kwargs):
+                requests.append(kwargs)
+                return responses.pop(0)
+
+            generator = TutorialGenerator(
+                communicator=SimpleNamespace(generate=generate),
+            )
+            rendered = []
+            def render(result, directory, stem, *args, **kwargs):
+                rendered.append(result)
+                path = directory / f"{stem}.html"
+                path.write_text(result, encoding="utf-8")
+                return path
+            generator.renderer = SimpleNamespace(render_html=render)
+            output = generator.process_file(source, root / "output")
+            self.assertTrue(output.is_file())
+            self.assertEqual(len(requests), 2)
+            self.assertTrue(any("Repair only prohibited" in str(request["system_instruction"])
+                                for request in requests))
+            self.assertEqual(len(list((root / "output").rglob("*_tutorial_math_repair_*.html"))), 1)
+            self.assertEqual(len(list((root / "output").rglob("*_tutorial_math_original_*.html"))), 1)
+
+    def test_syllabus_tutorial_prompt_and_audit_are_applied_before_rendering(self):
+        from academic_content_pipeline.content_processors import TutorialGenerator
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "unit.yaml"
+            source.write_text(SYLLABUS, encoding="utf-8")
+            requests = []
+            generator = TutorialGenerator(
+                communicator=SimpleNamespace(generate=lambda **kwargs: requests.append(kwargs) or tutorial_html()),
+                languages=["english"], standards="wbjee",
+            )
+            def render(result, directory, stem, *args, **kwargs):
+                path = directory / (stem + ".html")
+                path.write_text(result, encoding="utf-8")
+                return path
+            generator.renderer = SimpleNamespace(render_html=render)
+            generator.process_file(source, root / "output")
+            prompt = requests[0]["contents"].text
+            self.assertIn("# WBJEE tutorial profile", prompt)
+            self.assertIn("1. SI units", prompt)
+            self.assertIn('data-tutorial-kind="concept"', prompt)
+            self.assertIn("state the assumptions and range of validity", prompt)
+            self.assertIn("only when answering it actually assesses that item", prompt)
+            self.assertIn("STRICT NEGATIVE RULE", prompt)
+            self.assertIn("NEVER put ANY translated word", prompt)
+            self.assertIn("- Generated Document: HTML\n- Final Artifacts: HTML", prompt)
+            self.assertNotIn("numerical, assertion-reason, or matching", prompt)
+
+            generator.communicator = SimpleNamespace(generate=lambda **kwargs: "<html>incomplete</html>")
+            generator.renderer = SimpleNamespace(render_html=lambda *args: self.fail("must not render invalid output"))
+            with self.assertRaisesRegex(ValueError, "complete HTML5"):
+                generator.process_file(source, root / "output")
+            self.assertEqual(1, len(list((root / "output").rglob("*_tutorial_failed_*.html"))))
+
+    def test_tutorial_bilingual_multiple_item_coverage(self):
+        for item_count in (3, 22):
+            with self.subTest(item_count=item_count):
+                items = [f"Concept {number}" for number in range(1, item_count + 1)]
+                html = tutorial_html(("english", "bengali"), item_count=item_count)
+                validate_syllabus_html(html, items, ["english", "bengali"])
+                invalid = html.replace(f'data-syllabus-items="{item_count}"', 'data-syllabus-items="2"')
+                with self.assertRaisesRegex(ValueError, rf"coverage missing items \[{item_count}\]"):
+                    validate_syllabus_html(invalid, items, ["english", "bengali"])
+
+    def test_tutorial_metadata_matches_html_and_tex_final_artifacts(self):
+        from academic_content_pipeline.content_processors import TutorialGenerator
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "chapter.md"
+            source.write_text("# Chapter\nContent", encoding="utf-8")
+            for engine, generate_pdf, document, artifacts in (
+                ("html", False, "HTML", "HTML"),
+                ("html", True, "HTML", "HTML and PDF"),
+                ("tex", True, "XeLaTeX", "PDF"),
+            ):
+                with self.subTest(engine=engine, generate_pdf=generate_pdf):
+                    requests = []
+                    generator = TutorialGenerator(
+                        communicator=SimpleNamespace(generate=lambda **kwargs: requests.append(kwargs) or "draft"),
+                        languages=["english"], standards="wbjee", pdf_engine=engine, generate_pdf=generate_pdf,
+                    )
+                    def render(result, directory, stem, *args, **kwargs):
+                        path = directory / (stem + (".pdf" if generate_pdf else ".html"))
+                        path.write_text(result, encoding="utf-8")
+                        return path
+                    generator.renderer = SimpleNamespace(render=render, render_html=render)
+                    generator.process_file(source, root / f"{engine}-{generate_pdf}")
+                    prompt = requests[0]["contents"].text
+                    self.assertIn(f"- Generated Document: {document}\n- Final Artifacts: {artifacts}", prompt)
+                    self.assertEqual(1, prompt.count("# Suggested content order"))
 
 
 if __name__ == "__main__":

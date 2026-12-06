@@ -17,5 +17,10 @@ From the current exam page image/text context, extract complete questions that c
 - Moodle's penalty is a retry penalty, not a wrong-answer deduction. Native
   multichoice cannot implement arbitrary conditional partial-credit rules.
   Do not substitute proportional credit or claim an unsupported rule works.
+- When provided or verified, check the exact paper's final-key corrections for
+  dropped questions, marks awarded to all candidates and alternative accepted
+  answer sets. Otherwise flag the key as unverified.
+  Distinguish complete alternatives from partial-credit subsets; inspect each
+  matrix row's rule and do not assume native matching scores it correctly.
 - If the source information is missing or the scoring rule cannot be expressed
   faithfully, flag it for review rather than inventing a grading scheme.

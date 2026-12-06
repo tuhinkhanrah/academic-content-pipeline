@@ -4,7 +4,9 @@ import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from academic_content_pipeline.extraction_grading import apply_extraction_grading, load_extraction_grading
+from academic_content_pipeline.extraction_grading import (
+    apply_extraction_grading, apply_markdown_grading, extraction_grading_instructions, load_extraction_grading,
+)
 from academic_content_pipeline.assessment_grading import finalize_generated_grading, generation_grading_contract
 
 
@@ -72,6 +74,31 @@ class ExtractionGradingTests(unittest.TestCase):
         self.assertEqual(score([1, 2, 3, 4]), 0)
         self.assertEqual(score([]), 0)
 
+    def test_reviewed_editorial_option_receives_full_credit(self):
+        self.data["questions"]["1"]["correct-options"] = [5]
+        node = self.choice("1").replace(
+            "</question>",
+            '<answer fraction="0"><text>D</text></answer>'
+            '<answer fraction="0"><text>None of the original options is correct.</text></answer>'
+            '</question>',
+        )
+        question = ET.fromstring(apply_extraction_grading([node], self.profile())[0])
+        self.assertEqual(
+            [answer.get("fraction") for answer in question.findall("answer")],
+            ["-25.0000000", "-25.0000000", "-25.0000000", "-25.0000000", "100.0000000"],
+        )
+        with self.assertRaisesRegex(ValueError, "absent option"):
+            apply_extraction_grading([self.choice("1")], self.profile())
+
+    def test_manual_review_placeholder_is_not_overwritten_by_reviewed_key(self):
+        node = self.choice("1").replace(
+            "</question>",
+            '<answer fraction="100"><text>Requires manual review</text></answer>'
+            '<tags><tag><text>review:required</text></tag></tags></question>',
+        )
+        with self.assertRaisesRegex(ValueError, "requires manual review"):
+            apply_extraction_grading([node], self.profile())
+
     def test_ambiguous_mappings_and_mismatched_keys_are_rejected(self):
         profile = self.profile()
         for nodes, complete, message in [
@@ -123,6 +150,243 @@ class ExtractionGradingTests(unittest.TestCase):
         self.assertEqual(numeric.findall("answer")[-1].findtext("text"), "*")
         self.assertEqual(numeric.findall("answer")[-1].get("fraction"), "-25.0000000")
 
+    def test_exact_set_is_emitted_for_reviewed_key(self):
+        self.data["sections"]["multi"] = {
+            "mode": "exact-multiple-choice", "correct": 4, "incorrect": -2, "unanswered": 0,
+        }
+        question = ET.fromstring(apply_extraction_grading([self.choice("2")], self.profile())[0])
+        self.assertEqual(question.get("type"), "bsconditional")
+        self.assertEqual(question.findtext("exactonly"), "1")
+        self.assertEqual(question.findtext("partialfraction"), "0.0000000")
+        self.assertEqual(question.findtext("wrongfraction"), "-0.5000000")
+        self.assertEqual([a.get("fraction") for a in question.findall("answer")],
+                         ["50.0000000", "0.0000000", "50.0000000"])
+        self.data["sections"]["multi"]["partial-per-correct"] = 1
+        with self.assertRaisesRegex(ValueError, "valid only for conditional"):
+            self.profile()
+
+    def test_exact_alternative_sets_require_valid_reviewed_positions(self):
+        self.data["sections"]["multi"] = {
+            "mode": "exact-multiple-choice", "correct": 4, "incorrect": -2, "unanswered": 0,
+        }
+        self.data["questions"]["2"] = {"section": "multi", "accepted-sets": [[1], [1, 3]]}
+        question = ET.fromstring(apply_extraction_grading([self.choice("2")], self.profile())[0])
+        self.assertEqual(question.findtext("acceptedsets"), "[[1],[1,3]]")
+        self.assertEqual([a.get("fraction") for a in question.findall("answer")],
+                         ["50.0000000", "0.0000000", "50.0000000"])
+        for invalid in [[], [[3, 1]], [[1], [1]], [[1, True]]]:
+            self.data["questions"]["2"]["accepted-sets"] = invalid
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.profile()
+        self.data["questions"]["2"]["accepted-sets"] = [[1], [1, 4]]
+        with self.assertRaisesRegex(ValueError, "absent option"):
+            apply_extraction_grading([self.choice("2")], self.profile())
+
+    def test_bonus_rules_require_full_marks_for_every_response(self):
+        self.data["sections"]["bonus"] = {
+            "mode": "bonus-all", "correct": 4, "incorrect": 4, "unanswered": 4,
+        }
+        self.data["questions"]["1"] = {"section": "bonus"}
+        self.data["questions"]["3"] = {"section": "bonus"}
+        numeric = ('<question type="numerical"><idnumber>3</idnumber>'
+                   '<answer fraction="100"><text>3.14</text><tolerance>0</tolerance></answer></question>')
+        choice, numerical = map(ET.fromstring, apply_extraction_grading([self.choice("1"), numeric], self.profile()))
+        self.assertEqual(choice.get("type"), "bsbonuschoice")
+        self.assertEqual(numerical.get("type"), "bsbonusnum")
+        self.assertEqual(choice.findtext("defaultgrade"), "4.0000000")
+        self.data["sections"]["bonus"]["unanswered"] = 0
+        with self.assertRaisesRegex(ValueError, "including unanswered"):
+            self.profile()
+
+    def test_policy_only_grading_routes_without_id_and_keeps_review_flag(self):
+        self.data.pop("questions")
+        self.data["answer-key"] = "unreviewed"
+        self.data["sections"]["multi"] = {
+            "mode": "conditional-multiple-choice", "correct": 4, "incorrect": -1,
+            "unanswered": 0, "partial": True, "partial-per-correct": 1,
+        }
+        node = (
+            '<question type="multichoice"><single>false</single>'
+            '<answer fraction="50"><text>A</text></answer>'
+            '<answer fraction="0"><text>B</text></answer>'
+            '<answer fraction="50"><text>C</text></answer>'
+            '<tags><tag><text>grading-policy:policy-1</text></tag></tags></question>'
+        )
+        profile = self.profile()
+        self.assertIn('policy-1: section="multi"', extraction_grading_instructions(profile))
+        question = ET.fromstring(apply_extraction_grading([node], profile, complete=True)[0])
+        self.assertIsNone(question.find("idnumber"))
+        self.assertEqual(question.get("type"), "bsconditional")
+        self.assertEqual(question.findtext("partialfraction"), "0.2500000")
+        self.assertEqual(question.findtext("wrongfraction"), "-0.2500000")
+        self.assertIn("review:required", [tag.text for tag in question.findall("tags/tag/text")])
+        for bad, message in [
+            (node.replace("grading-policy:policy-1", "grading-policy:policy-99"), "Unknown"),
+            (node.replace("grading-policy:policy-1", "other"), "Missing"),
+            (node.replace("<single>false", "<single>true"), "response format"),
+            (node.replace('fraction="50"', 'fraction="0"'), "total 100"),
+            (node.replace("</tags>", "<tag><text>grading-policy:policy-1</text></tag></tags>"), "Duplicate"),
+            (node.replace("</tags>", "<tag><text>grading:unsupported</text></tag></tags>"), "Unsupported"),
+        ]:
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                apply_extraction_grading([bad], profile)
+        self.data["answer-key"] = "verified"
+        with self.assertRaisesRegex(ValueError, "unreviewed"):
+            self.profile()
+
+    def test_reviewed_key_uses_source_tags_and_checks_policy(self):
+        self.data["questions"] = {
+            "physics:5": {"section": "single", "correct-options": [2]},
+            "chemistry:5": {"section": "multi", "correct-options": [1, 3]},
+        }
+        profile = self.profile()
+        def tagged(identity, policy, single):
+            return (f'<question type="multichoice"><single>{single}</single>'
+                    '<answer fraction="100"><text>A</text></answer>'
+                    '<answer fraction="0"><text>B</text></answer>'
+                    '<answer fraction="0"><text>C</text></answer>'
+                    f'<tags><tag><text>source-question:{identity}</text></tag>'
+                    f'<tag><text>grading-policy:policy-{policy}</text></tag></tags></question>')
+        physics = tagged("physics:5", 3, "true")
+        chemistry = tagged("chemistry:5", 1, "false")
+        result = [ET.fromstring(item) for item in apply_extraction_grading([physics, chemistry], profile, complete=True)]
+        self.assertEqual([q.findtext("defaultgrade") for q in result], ["2.0000000", "2.0000000"])
+        self.assertEqual(result[0].findall("answer")[1].get("fraction"), "100.0000000")
+        self.assertIsNone(result[0].find("idnumber"))
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            apply_extraction_grading([tagged("physics:5", 1, "false")], profile)
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            apply_extraction_grading([physics, physics], profile)
+        with self.assertRaisesRegex(ValueError, "missing"):
+            apply_extraction_grading([physics], profile, complete=True)
+
+    def test_policy_only_numeric_and_bonus_modes(self):
+        self.data.pop("questions")
+        self.data["answer-key"] = "unreviewed"
+        self.data["sections"] = {
+            "a-numeric": {"mode": "numerical", "correct": 4, "incorrect": -1, "unanswered": 0},
+            "b-bonus": {"mode": "bonus-all", "correct": 3, "incorrect": 3, "unanswered": 3},
+        }
+        numeric = ('<question type="numerical"><answer fraction="100"><text>3</text><tolerance>0</tolerance>'
+                   '</answer><tags><tag><text>grading-policy:policy-1</text></tag></tags></question>')
+        bonus = ('<question type="numerical"><answer fraction="100"><text>5</text><tolerance>0</tolerance>'
+                 '</answer><tags><tag><text>grading-policy:policy-2</text></tag></tags></question>')
+        result = [ET.fromstring(item) for item in apply_extraction_grading([numeric, bonus], self.profile())]
+        self.assertEqual([q.get("type") for q in result], ["bsnegativenum", "bsbonusnum"])
+        self.assertTrue(all(q.findtext("tags/tag[last()]/text") == "review:required" for q in result))
+
+    def test_markdown_policy_routes_and_marks_unsupported_cases(self):
+        markdown = (
+            "# Profile\n## Scoped marking schemes\n"
+            "### Scheme 1: Physics — SECTION 2\n- Questions: 5-9\n- Origin: `paper`\n"
+            "- Marking scheme: Full Marks : +4 ONLY if (all) the correct option(s) is(are) chosen; "
+            "Partial Marks : +3 If all the four options are correct but ONLY three options are chosen; "
+            "Partial Marks : +2 If three or more options are correct but ONLY two options are chosen, both of which are correct; "
+            "Partial Marks : +1 If two or more options are correct but ONLY one option is chosen and it is a correct option; "
+            "Zero Marks : 0 If none of the options is chosen (i.e. the question is unanswered); "
+            "Negative Marks : -1 in all other cases.\n"
+            "### Scheme 2: All — Unclear\n- Questions: all\n- Origin: `default`\n"
+            "- Marking scheme: correct +4, incorrect -1, unanswered 0\n"
+        )
+        tags = [
+            "standard:jee-advanced", "grading-policy:policy-1", "grading-mode:conditional-multiple-choice",
+            "grading-correct:4", "grading-incorrect:-1", "grading-unanswered:0",
+            "grading-partial-per-correct:1", "grading-mode-extra:keep",
+        ]
+        def node(values):
+            return ('<question type="multichoice"><single>false</single>'
+                    '<answer fraction="50"><text>A</text></answer>'
+                    '<answer fraction="0"><text>B</text></answer>'
+                    '<answer fraction="50"><text>C</text></answer>'
+                    '<answer fraction="0"><text>D</text></answer><tags>'
+                    + "".join(f"<tag><text>{tag}</text></tag>" for tag in values)
+                    + '</tags></question>')
+        result = ET.fromstring(apply_markdown_grading([node(tags)], markdown)[0])
+        self.assertEqual(result.get("type"), "bsconditional")
+        self.assertEqual(result.findtext("defaultgrade"), "4.0000000")
+        self.assertEqual(result.findtext("partialfraction"), "0.2500000")
+        self.assertEqual(result.findtext("wrongfraction"), "-0.2500000")
+        self.assertEqual(result.findtext("exactonly"), "0")
+        self.assertIsNone(result.find("idnumber"))
+        self.assertEqual([item.text for item in result.findall("tags/tag/text")], [
+            "standard:jee-advanced", "grading-policy:policy-1", "grading-mode-extra:keep", "review:required",
+        ])
+        for bad in [
+            [tag for tag in tags if not tag.startswith("grading-partial-per-correct:")],
+            [tag.replace("policy-1", "policy-2") for tag in tags],
+            [tag.replace("grading-incorrect:-1", "grading-incorrect:-2") for tag in tags],
+            ["grading:unsupported"],
+        ]:
+            question = ET.fromstring(apply_markdown_grading([node(bad)], markdown)[0])
+            self.assertEqual(question.get("type"), "multichoice")
+            self.assertIn("grading:unsupported", [item.text for item in question.findall("tags/tag/text")])
+            self.assertIn("review:required", [item.text for item in question.findall("tags/tag/text")])
+            self.assertFalse(any(
+                item.text.startswith(("grading-mode:", "grading-correct:", "grading-incorrect:",
+                                      "grading-unanswered:", "grading-partial-per-correct:"))
+                for item in question.findall("tags/tag/text")
+            ))
+        conflict = [tag.replace("grading-incorrect:-1", "grading-incorrect:0") for tag in tags]
+        questions = [ET.fromstring(item) for item in apply_markdown_grading([node(tags), node(conflict)], markdown)]
+        self.assertTrue(all(q.get("type") == "multichoice" for q in questions))
+        self.assertTrue(all("grading:unsupported" in [tag.text for tag in q.findall("tags/tag/text")]
+                            for q in questions))
+        ambiguous = markdown.replace(
+            "If all the four options are correct but ONLY three options are chosen",
+            "for any three options",
+        )
+        question = ET.fromstring(apply_markdown_grading([node(tags)], ambiguous)[0])
+        self.assertEqual(question.get("type"), "multichoice")
+        self.assertIn("grading:unsupported", [tag.text for tag in question.findall("tags/tag/text")])
+        four_option_rule = markdown.replace("Negative Marks : -1", "Negative Marks : -2")
+        two_mark_penalty = [tag.replace("grading-incorrect:-1", "grading-incorrect:-2") for tag in tags]
+        question = ET.fromstring(apply_markdown_grading([node(two_mark_penalty)], four_option_rule)[0])
+        self.assertEqual(question.get("type"), "bsconditional")
+        self.assertEqual(question.findtext("wrongfraction"), "-0.5000000")
+        three_options = node(tags).replace('<answer fraction="0"><text>D</text></answer>', "")
+        question = ET.fromstring(apply_markdown_grading([three_options], markdown)[0])
+        self.assertIn("grading:unsupported", [tag.text for tag in question.findall("tags/tag/text")])
+
+    def test_markdown_numerical_and_unsupported_special_rules(self):
+        markdown = (
+            "## Scoped marking schemes\n### Scheme 1: All — Section 3\n"
+            "- Origin: `paper`\n"
+            "- Marking scheme: Full Marks : +4 for the correct numerical value; "
+            "Zero Marks : 0 in all other cases.\n"
+        )
+        tags = ["grading-policy:policy-1", "grading-mode:numerical",
+                "grading-correct:4", "grading-incorrect:0", "grading-unanswered:0"]
+        node = ('<question type="numerical"><answer fraction="100"><text>42</text>'
+                '<tolerance>0</tolerance></answer><tags>'
+                + "".join(f"<tag><text>{tag}</text></tag>" for tag in tags)
+                + '</tags></question>')
+        result = ET.fromstring(apply_markdown_grading([node], markdown)[0])
+        self.assertEqual(result.get("type"), "numerical")
+        self.assertEqual(result.findtext("defaultgrade"), "4.0000000")
+        self.assertIn("review:required", [item.text for item in result.findall("tags/tag/text")])
+        for extra in (" Alternative answers are accepted.", " A matrix rule applies."):
+            result = ET.fromstring(apply_markdown_grading([node], markdown.replace(
+                "in all other cases.", "in all other cases." + extra))[0])
+            self.assertIn("grading:unsupported", [item.text for item in result.findall("tags/tag/text")])
+
+    def test_markdown_bonus_requires_explicit_blank_award(self):
+        markdown = (
+            "## Scoped marking schemes\n### Scheme 1: All — Question 1\n"
+            "- Origin: `paper`\n- Marking scheme: +4 marks for all candidates, including blank responses.\n"
+        )
+        tags = ["grading-policy:policy-1", "grading-mode:bonus-all", "grading-correct:4",
+                "grading-incorrect:4", "grading-unanswered:4"]
+        node = ('<question type="numerical"><answer fraction="100"><text>42</text>'
+                '<tolerance>0</tolerance></answer><tags>'
+                + "".join(f"<tag><text>{tag}</text></tag>" for tag in tags)
+                + '</tags></question>')
+        result = ET.fromstring(apply_markdown_grading([node], markdown)[0])
+        self.assertEqual(result.get("type"), "bsbonusnum")
+        unclear = markdown.replace(", including blank responses", "")
+        result = ET.fromstring(apply_markdown_grading([node], unclear)[0])
+        self.assertEqual(result.get("type"), "numerical")
+        self.assertIn("grading:unsupported", [item.text for item in result.findall("tags/tag/text")])
+
     def test_nonstandard_fraction_and_excess_partial_credit_fail_closed(self):
         self.data["sections"]["single"]["incorrect"] = -0.74
         with self.assertRaisesRegex(ValueError, "not supported by Moodle XML"):
@@ -130,11 +394,20 @@ class ExtractionGradingTests(unittest.TestCase):
         self.data["sections"]["single"]["incorrect"] = -0.5
         self.data["sections"]["multi"].update({
             "mode": "conditional-multiple-choice", "correct": 2,
-            "incorrect": -0.5, "partial-per-correct": 1,
+            "incorrect": -0.5, "partial-per-correct": 1.5,
         })
         self.data["questions"]["2"]["correct-options"] = [1, 2, 3]
-        with self.assertRaisesRegex(ValueError, "partial credit must be less"):
+        with self.assertRaisesRegex(ValueError, "partial credit must not exceed"):
             self.profile()
+
+    def test_conditional_full_mark_for_either_of_two_correct_options(self):
+        self.data["sections"]["multi"].update({
+            "mode": "conditional-multiple-choice", "correct": 4,
+            "incorrect": -2, "partial-per-correct": 4,
+        })
+        question = ET.fromstring(apply_extraction_grading([self.choice("2")], self.profile())[0])
+        self.assertEqual(question.findtext("partialfraction"), "1.0000000")
+        self.assertEqual(question.findtext("wrongfraction"), "-0.5000000")
 
     def test_duplicate_yaml_keys_are_rejected(self):
         self.path.write_text("questions:\n  '1': {}\n  '1': {}\n", encoding="utf-8")

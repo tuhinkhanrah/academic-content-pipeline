@@ -30,6 +30,11 @@ from typing import Iterable, List
 
 from mirrored_path_utils import rebuild_mirrored_combined_xml, resolve_subtree
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from academic_content_pipeline.grading_profiles import (
+    DEFAULT_GRADING_PROFILE_MODEL, DEFAULT_SCHEME, add_grading_profile_options,
+)
+
 
 def normalize_standard(value: str) -> str:
     value = value.strip().lower()
@@ -175,6 +180,11 @@ def command_for_pdf(
     bucket_name: str | None = None,
     instruction_file: Path | None = None,
     top_category: str | None = None,
+    repair_invalid_xml: bool = False,
+    use_grading_profile: bool = False,
+    grading_profile_model: str = DEFAULT_GRADING_PROFILE_MODEL,
+    force_grading_profile: bool = False,
+    default_scheme: str | None = DEFAULT_SCHEME,
 ) -> List[str]:
     output_dir = build_output_dir(source_root, pdf_path, output_root)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -210,6 +220,14 @@ def command_for_pdf(
         cmd.extend(["--batch-size", str(int(batch_size))])
     if force:
         cmd.append("--force")
+    if repair_invalid_xml:
+        cmd.append("--repair-invalid-xml")
+    if use_grading_profile:
+        cmd.extend(["--use-grading-profile", "--grading-profile-model", grading_profile_model])
+        if default_scheme is not None:
+            cmd.extend(["--default-scheme", default_scheme])
+        if force_grading_profile:
+            cmd.append("--force-grading-profile")
     if resume:
         cmd.append("--resume")
     if replace_pages:
@@ -256,6 +274,7 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument("--instruction-file", type=Path, default=None, help="Optional instruction file to pass to extraction.")
     parser.add_argument("--dry-run", action="store_true", help="Only print the commands without executing them.")
     parser.add_argument("--force", action="store_true", help="Re-run extraction even when the target XML already exists.")
+    parser.add_argument("--repair-invalid-xml", action="store_true", help="Attempt AI syntax repair of malformed XML.")
     parser.add_argument(
         "--rebuild-combined-xml",
         action="store_true",
@@ -271,7 +290,14 @@ def main(argv: List[str] | None = None) -> int:
     )
     parser.add_argument("--disable-ocr-cache", action="store_true", help="Disable the local OCR cache for the extraction run.")
     parser.add_argument("--verbose", action="store_true", help="Print per-file metadata details.")
+    add_grading_profile_options(parser)
     args = parser.parse_args(argv)
+    if args.force_grading_profile and not args.use_grading_profile:
+        parser.error("--force-grading-profile requires --use-grading-profile.")
+    if args.force_grading_profile and (args.resume or args.replace_pages):
+        parser.error("--force-grading-profile cannot be combined with --resume or --replace-pages.")
+    if args.default_scheme is not None and not args.default_scheme.strip():
+        parser.error("--default-scheme must not be empty.")
     if args.force and (args.resume or args.replace_pages):
         parser.error(
             "--force cannot be combined with --resume or a replacement option."
@@ -320,6 +346,7 @@ def main(argv: List[str] | None = None) -> int:
                 args.force
                 or args.resume
                 or bool(args.replace_pages)
+                or args.use_grading_profile
             ),
         ):
             if args.verbose:
@@ -350,6 +377,11 @@ def main(argv: List[str] | None = None) -> int:
             bucket_name=args.bucket_name,
             instruction_file=args.instruction_file,
             top_category=args.top_category,
+            repair_invalid_xml=args.repair_invalid_xml,
+            use_grading_profile=args.use_grading_profile,
+            grading_profile_model=args.grading_profile_model,
+            force_grading_profile=args.force_grading_profile,
+            default_scheme=args.default_scheme,
         )
         if args.dry_run:
             print(" ".join(cmd))

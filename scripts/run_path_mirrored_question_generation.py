@@ -35,7 +35,7 @@ from mirrored_path_utils import rebuild_mirrored_combined_xml, resolve_subtree
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from academic_content_pipeline.chapter_output_integrity import chapter_output_record, check_chapter_records
-from academic_content_pipeline.chapter_sources import is_chapter_source
+from academic_content_pipeline.chapter_sources import is_chapter_source, question_output_stem
 from academic_content_pipeline.moodle_categories import build_category_path
 
 
@@ -103,16 +103,37 @@ def iter_source_files(source_root: Path) -> Iterable[Path]:
             yield path
 
 
-def has_dedicated_chapter_output(input_path: Path) -> bool:
-    return re.fullmatch(r"[a-z]{4}\d{3}", input_path.stem, flags=re.IGNORECASE) is not None
-
-
 def build_output_dir(source_root: Path, input_path: Path, output_root: Path) -> Path:
     relative_input_path = input_path.relative_to(source_root)
-    output_dir = output_root / relative_input_path.parent
-    if has_dedicated_chapter_output(input_path):
-        return output_dir / input_path.stem
-    return output_dir
+    return output_root / relative_input_path.parent / input_path.stem
+
+
+def has_question_artifacts(directory: Path, prefix: str, output_format: str) -> bool:
+    if not directory.is_dir():
+        return False
+    extension = "pdf" if output_format == "pdf" else "xml"
+    if (directory / f"{prefix}.{extension}").is_file():
+        return True
+    if output_format == "pdf":
+        return False
+    if (directory / f"{prefix}_question_types.json").is_file():
+        return True
+    chunks = directory / ".question_type_chunks"
+    if chunks.is_dir() and any(
+        path.is_dir() and not (
+            prefix.endswith("_english")
+            and path.name[len(prefix) + 1:].startswith(("bengali_", "hindi_"))
+        )
+        for path in chunks.glob(f"{prefix}_*")
+    ):
+        return True
+    for path in directory.glob(f"{prefix}_*.xml"):
+        suffix = path.name[len(prefix) + 1:]
+        if prefix.endswith("_english") and suffix.startswith(("bengali_", "hindi_")):
+            continue
+        if path.is_file():
+            return True
+    return False
 
 
 def normalize_name_token(value: str) -> str:
@@ -572,6 +593,7 @@ def command_for_input(
     source_root: Path | None = None,
     split_large_question_types: bool = False,
     question_type_chunk_size: int = 40,
+    repair_invalid_xml: bool = False,
 ) -> List[str]:
     output_dir.mkdir(parents=True, exist_ok=True)
     command = [
@@ -631,6 +653,8 @@ def command_for_input(
         command.extend(["--translate-to", translate_to])
     if force:
         command.append("--force")
+    if repair_invalid_xml:
+        command.append("--repair-invalid-xml")
     if watermark_text and output_format == "pdf":
         command.extend(["--watermark-text", watermark_text])
     if header_text and output_format == "pdf":
@@ -729,6 +753,7 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument("--footer-text", default="", help="Optional repeating footer on HTML-rendered PDFs.")
     parser.add_argument("--dry-run", action="store_true", help="Print commands without running them.")
     parser.add_argument("--force", action="store_true", help="Generate even if a matching output already exists.")
+    parser.add_argument("--repair-invalid-xml", action="store_true", help="Attempt AI syntax repair of malformed XML.")
     parser.add_argument(
         "--rebuild-combined-xml",
         action="store_true",
@@ -767,6 +792,8 @@ def main(argv: List[str] | None = None) -> int:
         )
     if args.rebuild_combined_xml and args.output_format != "xml":
         parser.error("--rebuild-combined-xml requires --output-format xml.")
+    if args.repair_invalid_xml and args.output_format != "xml":
+        parser.error("--repair-invalid-xml requires --output-format xml.")
     translate_targets = list(
         dict.fromkeys(
             language.strip()
@@ -838,7 +865,8 @@ def main(argv: List[str] | None = None) -> int:
             standard,
             subject,
         )
-        output_dir = build_output_dir(source_root, input_path, output_root)
+        chapter_output_dir = build_output_dir(source_root, input_path, output_root)
+        legacy_output_dir = chapter_output_dir.parent
         current_spec_data = None
         current_spec_error: Exception | None = None
         if selected_spec_path is not None:
@@ -853,6 +881,57 @@ def main(argv: List[str] | None = None) -> int:
             args.languages,
             current_spec_exam_name,
         )
+        prefixes = [current_prefix]
+        if translate_targets:
+            prefixes.append(build_output_prefix(input_path, standard, "english", current_spec_exam_name))
+            prefixes.extend(
+                build_output_prefix(input_path, standard, f"english,{language}", current_spec_exam_name)
+                for language in translate_targets
+            )
+        source_stem = re.sub(r"[^a-zA-Z0-9._-]+", "_", input_path.stem).strip("._-") or "output"
+        embedded = {}
+        if args.separate_by_question_type:
+            for directory in (legacy_output_dir, chapter_output_dir):
+                if directory.is_dir():
+                    embedded[directory] = find_embedded_adaptive_manifest(
+                        directory, current_prefix, source_stem, args.languages, translate_targets,
+                    )
+        legacy_exists = bool(embedded.get(legacy_output_dir)) or any(
+            has_question_artifacts(legacy_output_dir, prefix, args.output_format)
+            for prefix in prefixes
+        )
+        chapter_exists = bool(embedded.get(chapter_output_dir)) or any(
+            has_question_artifacts(chapter_output_dir, question_output_stem(prefix, args.output_format), args.output_format)
+            for prefix in prefixes
+        )
+        if args.output_format == "pdf":
+            for name in prefixes:
+                old_pdf = chapter_output_dir / f"{name}.pdf"
+                new_pdf = chapter_output_dir / f"{question_output_stem(name, 'pdf')}.pdf"
+                prompts = chapter_output_dir / ".tmp" / "prompts"
+                question_prompt = prompts / f"{name}_generation_prompt.md"
+                tutorial_prompt = prompts / f"{name}_tutorial_prompt.md"
+                if (old_pdf.is_file() and not new_pdf.is_file()
+                        and (question_prompt.is_file() or not tutorial_prompt.is_file())):
+                    raise ValueError(
+                        f"Existing PDF may be an older question output: {old_pdf}. "
+                        "Review its identity and migrate it before generating PDF questions."
+                    )
+        if legacy_exists and chapter_exists:
+            raise ValueError(
+                f"Question outputs exist in both {legacy_output_dir} and {chapter_output_dir}; "
+                "review and consolidate them before generating."
+            )
+        if legacy_exists:
+            if args.force:
+                raise ValueError(
+                    f"Existing question outputs use the old location {legacy_output_dir}; "
+                    "review and migrate them or use a separate output root before forcing generation."
+                )
+            output_dir = legacy_output_dir
+            print(f"Using existing question outputs in old location: {output_dir}")
+        else:
+            output_dir = chapter_output_dir
         embedded_spec_manifest_path = None
         effective_spec_data = current_spec_data
         if (
@@ -860,14 +939,7 @@ def main(argv: List[str] | None = None) -> int:
             and output_dir.is_dir()
             and (not args.force or current_spec_data is None)
         ):
-            saved_checkpoint = find_embedded_adaptive_manifest(
-                output_dir,
-                current_prefix,
-                re.sub(r"[^a-zA-Z0-9._-]+", "_", input_path.stem).strip("._-")
-                or "output",
-                args.languages,
-                translate_targets,
-            )
+            saved_checkpoint = embedded.get(output_dir)
             if saved_checkpoint is not None:
                 embedded_spec_manifest_path, effective_spec_data = saved_checkpoint
         if effective_spec_data is None:
@@ -945,6 +1017,10 @@ def main(argv: List[str] | None = None) -> int:
                 for target_language in translate_targets
             )
             prefix_languages.extend(["english", target] for target in translate_targets)
+        if output_dir == chapter_output_dir:
+            required_prefixes = [
+                question_output_stem(value, args.output_format) for value in required_prefixes
+            ]
         categories = {
             prefix: build_category_path(args.top_category, source_root, input_path, languages)
             for prefix, languages in zip(required_prefixes, prefix_languages)
@@ -1015,6 +1091,11 @@ def main(argv: List[str] | None = None) -> int:
             )
             skipped_files.append((input_path, first_existing))
             continue
+        if legacy_exists and args.output_format == "pdf":
+            raise ValueError(
+                f"Existing PDF question outputs in {legacy_output_dir} are incomplete; "
+                "review and migrate them or use a separate output root."
+            )
         command = command_for_input(
             input_path,
             output_dir,
@@ -1050,8 +1131,9 @@ def main(argv: List[str] | None = None) -> int:
             bucket_name=args.bucket_name,
             top_category=args.top_category if args.output_format == "xml" else None,
             source_root=source_root,
+            repair_invalid_xml=args.repair_invalid_xml,
         )
-        if has_dedicated_chapter_output(input_path):
+        if output_dir == chapter_output_dir:
             command.append("--output-dir-is-work-dir")
         if args.dry_run:
             print(subprocess.list2cmdline(command))

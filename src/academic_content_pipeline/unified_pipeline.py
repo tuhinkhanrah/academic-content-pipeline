@@ -50,6 +50,7 @@ from academic_content_pipeline.content_processors import (
     TutorialGenerator,
 )
 from academic_content_pipeline.paper_batch import PaperBatchRunner, is_batch_paper_spec
+from academic_content_pipeline.grading_profiles import add_grading_profile_options
 from academic_content_pipeline.reference_paper import parse_reference_arguments
 from academic_content_pipeline.artifact_translator import (
     is_valid_moodle_xml_file,
@@ -233,6 +234,10 @@ def add_category_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--top-category", help="Top-level Moodle question bank category.")
     parser.add_argument("--source-root", type=Path, help="Root for source-relative Moodle category paths.")
     parser.add_argument("--defer-combined-xml", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--repair-invalid-xml", action="store_true",
+        help="Attempt AI syntax repair of malformed XML before the existing retry or failure path.",
+    )
 
 
 def add_task_subparsers(subparser_dest: Any) -> None:
@@ -267,8 +272,9 @@ def add_task_subparsers(subparser_dest: Any) -> None:
     p_ext.add_argument("--verify-online", action="store_true", help="Verify answers online.")
     p_ext.add_argument(
         "--grading-profile", type=Path, default=None,
-        help="Reviewed per-paper section scoring and answer key for Moodle XML grading.",
+        help="Per-paper Moodle scoring profile with a reviewed answer key or explicitly unreviewed answers.",
     )
+    add_grading_profile_options(p_ext)
 
     # 2. generate-questions
     p_chap = subparser_dest.add_parser("generate-questions", help="Synthesize practice questions from chapter PDF/Markdown/YAML.")
@@ -350,6 +356,11 @@ def add_task_subparsers(subparser_dest: Any) -> None:
         "--render-pdf",
         action="store_true",
         help="Render existing HTML input to PDF without running AI generation; save the PDF beside the HTML.",
+    )
+    p_tutorial.add_argument(
+        "--review-tutorial",
+        action="store_true",
+        help="Run an additional AI review of the generated draft (an extra model request).",
     )
 
     # 5. generate-paper
@@ -661,6 +672,13 @@ def main():
 
     if task == "generate-papers":
         task = "generate-paper"
+    if task == "extract":
+        if args.force_grading_profile and not args.use_grading_profile:
+            parser.error("--force-grading-profile requires --use-grading-profile.")
+        if args.force_grading_profile and (args.resume or args.replace_pages):
+            parser.error("--force-grading-profile cannot be combined with --resume or --replace-pages.")
+        if args.default_scheme is not None and not args.default_scheme.strip():
+            parser.error("--default-scheme must not be empty.")
     if task == "generate-questions" and args.output_dir_is_work_dir and (
         args.input_file is None or args.input_dir is not None
     ):
@@ -723,6 +741,9 @@ def main():
             parser.error(
                 "--split-large-question-types requires --separate-by-question-type."
             )
+    if task in {"extract", "generate-questions", "generate-paper"}:
+        if args.repair_invalid_xml and args.output_format != "xml":
+            parser.error("--repair-invalid-xml requires --output-format xml.")
     if task == "generate-paper":
         if args.category_year is not None and args.output_format != "xml":
             parser.error("--category-year requires --output-format xml.")
@@ -771,6 +792,8 @@ def main():
             parser.error("--render-pdf is only supported with generate-tutorial.")
         if args.generate_pdf:
             parser.error("--generate-pdf cannot be combined with --render-pdf.")
+        if args.review_tutorial:
+            parser.error("--review-tutorial cannot be combined with --render-pdf.")
         if args.pdf_engine != "html":
             parser.error("--render-pdf requires --pdf-engine html.")
         if bool(args.input_file) == bool(args.input_dir):
@@ -1019,6 +1042,11 @@ def main():
                 top_category=args.top_category if args.output_format == "xml" else None,
                 source_root=args.source_root if args.output_format == "xml" else None,
                 grading_profile=getattr(args, "grading_profile", None),
+                repair_invalid_xml=args.repair_invalid_xml,
+                use_grading_profile=args.use_grading_profile,
+                grading_profile_model=args.grading_profile_model,
+                force_grading_profile=args.force_grading_profile,
+                default_scheme=args.default_scheme,
             )
             if args.input_file:
                 extractor.process_file(args.input_file, args.output_dir)
@@ -1072,6 +1100,7 @@ def main():
                 ),
                 top_category=args.top_category if args.output_format == "xml" else None,
                 source_root=args.source_root if args.output_format == "xml" else None,
+                repair_invalid_xml=args.repair_invalid_xml,
             )
             if args.input_file:
                 generator.process_file(
@@ -1097,6 +1126,7 @@ def main():
                 output_format="pdf",
                 pdf_engine=args.pdf_engine,
                 generate_pdf=args.generate_pdf,
+                review_tutorial=args.review_tutorial,
                 page_range=args.page_range,
                 tutorial_title=getattr(args, "title", None),
                 watermark_text=getattr(args, "watermark_text", ""),
@@ -1147,6 +1177,7 @@ def main():
                 watermark_text=getattr(args, "watermark_text", ""),
                 header_text=getattr(args, "header_text", ""),
                 footer_text=getattr(args, "footer_text", ""),
+                repair_invalid_xml=args.repair_invalid_xml,
             )
             if args.output_format == "xml":
                 if args.category_year is not None:

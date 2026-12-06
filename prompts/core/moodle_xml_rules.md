@@ -1,5 +1,5 @@
 # Output Contract
-- Output ONLY valid <question type="...">...</question> nodes.
+- Output one well-formed `<quiz>` document containing only typed `<question type="...">...</question>` elements. Follow the task-specific prompt contract for question counts and no-question cases. Do not return Markdown fences or explanatory text.
 
 ## XML Solution Rendering
 - Apply the complete format-neutral reasoning and multilingual solution contract from `reasoning_rules.md`.

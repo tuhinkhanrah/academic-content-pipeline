@@ -14,7 +14,7 @@ Given textbook/chapter content, generate high-quality practice questions in vali
 - Return the complete Moodle XML document inline in your final response. Do not return a file path, progress log, validation report, explanation, or summary instead of the XML.
 - The response must begin with `<?xml` or `<quiz>` and end with `</quiz>`.
 - The `<quiz>` document must contain the generated `<question>` elements directly; never place narrative text directly inside `<quiz>`.
-- If content is non-academic or insufficient, return an empty string `""`.
+- If content is non-academic or insufficient and runtime constraints allow zero questions, return exactly `<quiz></quiz>`. Never return an empty string. If a positive exact question count is required, follow that count instead of returning an empty quiz.
 - Use inline `<svg>` for diagrams, circuits, graphs, ray diagrams, chemistry structures, and geometry figures, biological cellular structures, anatomical schematics, and organelle, etc inside the relevant question text.
 
 # Priority Order (Critical)
@@ -36,7 +36,7 @@ Given textbook/chapter content, generate high-quality practice questions in vali
 - Follow runtime constraints from user prompt (question count, grade, penalty, tags).
 - If runtime constraints specify an exact total question count, generate exactly that many parseable question nodes. Do not stop early or return fewer questions.
 - If runtime constraints specify exact difficulty counts, meet each difficulty count exactly and track the allocation while generating.
-- Otherwise, treat runtime question count as a maximum cap and choose the actual number dynamically from 0..max based on concept quality, novelty, and solvability in the current page/content block.
+- Otherwise, treat runtime question count as a maximum cap and choose the actual number dynamically from 0..max based on concept quality, novelty, and solvability in the current page/content block. If the chosen count is zero, return exactly `<quiz></quiz>`.
 - Prefer fewer high-quality questions over filler; output 0 questions when the source block is weak or non-assessable.
 - Use only question formats permitted by the selected exam's instructions and runtime constraints.
 - Vary concepts, skills, and contexts only within the permitted format.

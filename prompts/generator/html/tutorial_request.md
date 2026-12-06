@@ -11,10 +11,10 @@ Create a complete tutorial from the supplied chapter or syllabus content. Explai
 - Use `\( ... \)` for inline math and `\[ ... \]` for display math. Never use `$` or `$$` delimiters.
 - Do not reference, embed, or depend on external or local image files. Do not emit `<img>` elements, image URLs, file paths, CSS background images, or other image references.
 - When a visual is useful, draw it directly in the HTML as inline `<svg>` markup. The SVG must be self-contained and must not use external resources, `<image>` elements, or linked assets.
-- Use the supplied source content for factual teaching points. Do not invent source-specific facts, data, source attributions, or past-paper claims; clearly label hypothetical values used in original examples.
+- Respect the supplied source's scope and factual teaching points. A syllabus outline is not a complete factual reference. Do not invent source-specific facts, data, source attributions, or past-paper claims; clearly label hypothetical values used in original examples.
 
 # Originality and Source Use
-- Treat the source Markdown and any reference images as a guide to topic scope and scientific accuracy, not as text or artwork to reproduce. Write explanations independently from the underlying concepts; never copy distinctive phrasing or paraphrase the source line by line.
+- Treat the source Markdown and any reference images as a guide to topic scope and, where they contain factual detail, a source for comparison, not as text or artwork to reproduce. Write explanations independently from the underlying concepts; never copy distinctive phrasing or paraphrase the source line by line.
 - Create an independent heading hierarchy, topic sequence, and table layouts. Develop core intuition, principles and mechanisms, exceptions and misconceptions, and original worked examples as relevant to each topic.
 - Invent fresh scenarios and numerical values for worked examples and practice questions instead of reusing source examples. Preserve established constants, equations, and scientific facts accurately, and label hypothetical values as assumptions.
 - Use reference images only to identify scientifically necessary components and labels. Draw original diagrams from scratch without tracing or imitating their layout, viewpoint, proportions, shading, or artistic style. Preserve necessary scientific geometry and relationships; omit a diagram if it cannot be drawn accurately without copying.
@@ -29,13 +29,13 @@ Create a complete tutorial from the supplied chapter or syllabus content. Explai
 - Replace every source-dependent cross-reference with an independent explanation, table, example, or diagram containing the information needed to understand the point. Omit it if it cannot be made self-contained from the supplied material.
 
 # Tutorial Content and Exam Alignment
-- Include concise teaching explanations, key concepts, definitions, equations, procedures, worked examples, and revision takeaways as appropriate to the source.
-- Include a section of original practice questions with correct answers and clear worked solutions. Questions must be solvable using the supplied content and standard prerequisite knowledge; do not leave answers implicit.
+- Explain every listed concept in sufficient depth, including key concepts, definitions, equations, procedures, worked examples, and revision takeaways as appropriate to the source.
+- Include a section of original practice questions with correct answers and clear worked solutions. Questions must be solvable using the concepts taught in the tutorial and standard prerequisite knowledge; do not leave answers implicit.
 - Never generate questions that are word-for-word reproductions of questions in the supplied source.
 - Align question style, depth, and difficulty with the selected standard: JEE Advanced, JEE Main, NEET UG, or WBJEE. Follow only the selected standard; do not mix examination formats.
 - If the selected standard is general, use a balanced school-level competitive-exam style.
 - Do not claim that generated questions appeared in an actual examination. Label them as practice questions.
-- Vary question forms where suitable (for example, single-correct MCQ, multiple-statement, numerical, assertion-reason, or matching) while respecting the selected examination level and avoiding unsupported formats.
+- Use only question forms allowed by the selected exam profile, when supplied; vary them where appropriate.
 - Keep explanations and solutions rigorous, unambiguous, and consistent with the material taught in the tutorial.
 
 # SVG Rules
@@ -59,27 +59,16 @@ Create a complete tutorial from the supplied chapter or syllabus content. Explai
 - Use normal document flow. Do not use absolute or fixed positioning for content, floats that cause overlap, negative margins, fixed content heights, multi-column text, or transforms that can make text collide.
 - Prevent text collisions: use readable line-height, adequate spacing, natural text wrapping, and sufficient separation between headings, paragraphs, formulas, lists, tables, questions, and solutions.
 - Apply `box-sizing: border-box` consistently. Keep the body, cards, tables, formulas, and SVGs within the available width using responsive widths and `max-width: 100%`.
-- Ensure long words, equations, code-like expressions, and table cells wrap or scroll safely instead of extending beyond the page.
+- Ensure long words, equations, code-like expressions, and table cells wrap safely instead of extending beyond the page; do not use scrollbars.
 - Keep tables narrow and simple; avoid wide layouts. Prefer stacked lists or compact two-column tables when content is too wide.
 - Include print CSS with A4 page sizing and explicit printable margins. Ensure no content, text, SVG, or table extends beyond those margins.
 - Avoid splitting a question from its answer or solution across pages where practical using print break properties.
 - Do not use remote fonts or external stylesheets. Use robust system-font fallbacks that support the requested scripts.
 - Use high-contrast colors that remain legible in grayscale printing.
 
-# Suggested Content Order
-1. Title and exam/syllabus context
-2. Learning objectives and overview
-3. Core concepts and explanations
-4. Definitions, equations, and important results
-5. Methods, procedures, or conceptual connections
-6. Worked examples
-7. Exam-style practice questions with answers and worked solutions
-8. Common pitfalls and revision checklist
-9. Concise final recap
-
 # Visible HTML Headings
 - Use topic-specific, natural headings for the tutorial.
-- Use exactly "Worked Examples" as the heading for the worked-examples section.
+- When English is requested, use "Worked Examples" as the English heading if worked examples are grouped in a section.
 - Do not emit "Original Worked Examples" anywhere in the HTML.
 - Name individual worked examples according to the concept being demonstrated (for example, "Applying Coulomb's Law" or "Calculating the Resultant Force").
 - Do not repeat the same heading label for every tutorial. The "Originality and Source Use" requirement is an instruction for creating independent content, not text that belongs in the HTML.
@@ -92,7 +81,8 @@ Create a complete tutorial from the supplied chapter or syllabus content. Explai
 - Target Languages: {{languages}}
 - Standards: {{standards}}
 - Global Tags: {{global_tags}}
-- Output Format: {{output_format}}
+- Generated Document: HTML
+- Final Artifacts: {{output_format}}
 - PDF Engine: {{pdf_engine}}
 
 {{language_instruction}}

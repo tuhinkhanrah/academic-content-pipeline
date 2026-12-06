@@ -148,7 +148,7 @@ def finalize_generated_grading(
         }
         validate_grading_contract(profile["sections"], profile["questions"])
         graded = ET.fromstring(apply_extraction_grading(
-            [ET.tostring(question, encoding="unicode")], profile, complete=True
+            [ET.tostring(question, encoding="unicode")], profile, complete=True, enforce_policy_tags=False
         )[0])
         for node in graded.findall("idnumber"):
             graded.remove(node)

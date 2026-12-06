@@ -106,6 +106,101 @@ class FakePaperGenerator:
 
 
 class PaperBatchTests(unittest.TestCase):
+    def test_paper_generation_rejects_an_empty_quiz_without_grading_policies(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            self.make_inputs(root)
+
+            with self.assertRaisesRegex(ValueError, "Generated paper contains no questions"):
+                PaperGenerator(
+                    communicator=SimpleNamespace(),
+                    ocr_engine=object(),
+                ).process_spec(
+                    root / "paper.yaml",
+                    root / "out",
+                    raw_response_override="<quiz></quiz>",
+                )
+
+    def test_saved_malformed_paper_response_is_repaired_before_caching(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            self.make_inputs(root)
+            invalid = (
+                '<quiz><question type="multichoice"><name><text>Q & A</text></name>'
+                '<answer fraction="100"><text>A</text></answer></question></quiz>'
+            )
+            corrected = invalid.replace("Q & A", "Q &amp; A")
+            calls = []
+
+            def generate(**kwargs):
+                calls.append(kwargs)
+                return corrected
+
+            cached = root / "saved.txt"
+            output = PaperGenerator(
+                communicator=SimpleNamespace(generate=generate), ocr_engine=object(),
+                repair_invalid_xml=True,
+            ).process_spec(
+                root / "paper.yaml", root / "out",
+                raw_response_override=invalid, raw_response_path=cached,
+            )
+            self.assertEqual(len(calls), 1)
+            self.assertIn(invalid, calls[0]["contents"].text)
+            self.assertEqual(ET.parse(output).getroot().findtext("question/name/text"), "Q & A")
+            self.assertEqual(ET.parse(cached).getroot().findtext("question/name/text"), "Q & A")
+            self.assertEqual(len(list((root / "out" / ".failed").glob("*_repair_*"))), 2)
+
+    def test_batch_resume_repairs_response_after_interrupted_repair(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            spec = self.make_inputs(root)
+            (root / "paper.yaml").write_text(
+                "exam_name: Sample Exam\nsubjects:\n"
+                "  - name: Biology\n    total_questions: 1\n    syllabus_file: syllabus.md\n"
+                "  - name: Physics\n    total_questions: 1\n    syllabus_file: syllabus.md\n",
+                encoding="utf-8",
+            )
+            invalid = (
+                '<quiz><question type="multichoice"><name><text>Q & A</text></name>'
+                '<questiontext><text>What is the answer?</text></questiontext>'
+                '<answer fraction="100"><text>A</text></answer></question></quiz>'
+            )
+            corrected = invalid.replace("Q & A", "Q &amp; A")
+            calls = []
+
+            def interrupted(**kwargs):
+                calls.append(kwargs)
+                if len(calls) == 1:
+                    return corrected.replace("Q &amp; A", "Biology").replace(
+                        "What is the answer?", "A distinct biology question?"
+                    )
+                if len(calls) == 2:
+                    return invalid
+                raise RuntimeError("interrupted during repair")
+
+            out = root / "out"
+            generator = PaperGenerator(
+                communicator=SimpleNamespace(generate=interrupted, model_name="test"),
+                ocr_engine=object(), repair_invalid_xml=True,
+            )
+            with self.assertRaisesRegex(RuntimeError, "interrupted during repair"):
+                PaperBatchRunner(generator).run(spec, out)
+
+            resumed_calls = []
+
+            def repair(**kwargs):
+                resumed_calls.append(kwargs)
+                return corrected
+
+            resumed = PaperGenerator(
+                communicator=SimpleNamespace(generate=repair, model_name="test"),
+                ocr_engine=object(), repair_invalid_xml=True,
+            )
+            result = PaperBatchRunner(resumed).run(spec, out, resume=True)
+            self.assertEqual(len(resumed_calls), 1)
+            self.assertIn(invalid, resumed_calls[0]["contents"].text)
+            self.assertEqual(len(ET.parse(result[0]).getroot().findall("question")), 2)
+
     def test_full_paper_grading_retries_invalid_policy_and_finalizes_before_cache(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
@@ -320,6 +415,23 @@ class PaperBatchTests(unittest.TestCase):
         )
         (root / "syllabus.md").write_text("Test syllabus", encoding="utf-8")
         return spec_path
+
+    def test_omitted_num_tests_uses_batch_spec_test_count(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            spec = self.make_inputs(root, test_count=2)
+            output = root / "output"
+            paths = PaperBatchRunner(
+                FakePaperGenerator(["first test", "second test"])
+            ).run(spec, output)
+
+            manifest = json.loads(
+                (output / "sample_exam_english_batch_generation.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertEqual(len(paths), 2)
+            self.assertEqual(manifest["test_count"], 2)
 
     def test_language_directories_migrate_and_resume_flat_batches_with_shared_reference(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
