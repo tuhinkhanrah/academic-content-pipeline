@@ -520,6 +520,13 @@ chapter YAML is an outline, not an independently verified factual reference;
 `placeholder: true` sources are explicitly warned about and require review.
 Title-only YAML sources cannot generate tutorials.
 
+HTML tutorials keep format, originality, math and print rules in the system
+prompt; the request supplies source content and runtime metadata. Shared teaching
+requirements, exam-specific profiles and numbered YAML audit markers are appended
+once. Translation-equivalence guidance is included only for multilingual requests.
+Changes to these source templates apply to newly assembled requests, not existing
+prompt snapshots or generated outputs.
+
 The teaching contract requests more detailed concept explanations, coverage of
 every syllabus item, at least six worked examples and fifteen practice questions
 per language, scaling up for chapter breadth.

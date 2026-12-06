@@ -41,7 +41,8 @@ def tutorial_guidance(prompt_root: Path, standard: str) -> str:
         profile = (
             f"# Tutorial standard: {standard}\n"
             "Use the supplied standard only. No exam-specific tutorial profile was supplied; "
-            "do not claim a specific exam format without supporting instructions."
+            "do not claim a specific exam format without supporting instructions. "
+            "For a general or unspecified standard, use a balanced school-level competitive-exam style."
         )
     return f"{common}\n\n{profile}"
 
@@ -69,7 +70,7 @@ For each requested language ({requested}), mark every substantive teaching block
 - `data-tutorial-language="..."` using the exact lowercase language name from the list above;
 - for concepts and questions, `data-syllabus-items="1,2"` listing the applicable item numbers.
 
-Use the same kind, ID and item numbers for corresponding blocks in every language. Do not nest marked blocks. Each question must contain nonempty elements marked `data-tutorial-part="answer"` and `data-tutorial-part="solution"` inside its question block. Each item must be mapped to at least one substantive concept block and one practice question in every language. For compound items, cover each concept separately in the coverage checklist, even when several concepts share an item number. Include at least six distinct examples and fifteen distinct questions per language.
+Use the same kind, ID and item numbers for corresponding blocks in every language. Do not nest marked blocks. Each question must contain nonempty elements marked `data-tutorial-part="answer"` and `data-tutorial-part="solution"` inside its question block. Each item must be mapped to at least one substantive concept block and one practice question in every language. For compound items, cover each concept separately in the coverage checklist, even when several concepts share an item number.
 """
 
 

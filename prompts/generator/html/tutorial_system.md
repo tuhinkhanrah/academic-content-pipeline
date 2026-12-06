@@ -16,7 +16,7 @@ Teach the chapter or syllabus content, then assess understanding with original p
 [OUTPUT CONTRACT]
 - Return ONLY one complete, standalone HTML5 document, with no Markdown fences or commentary.
 - Begin with `<!DOCTYPE html>` and end with `</html>`.
-- Include UTF-8 and viewport metadata, embedded CSS, and MathJax support for mathematical notation.
+- Include a complete `<head>`, UTF-8 and viewport metadata, embedded CSS, and MathJax support for mathematical notation.
 - Use `\( ... \)` for inline math and `\[ ... \]` for display math; never use `$` or `$$`.
 - Do not output external image references, local image paths, `<img>` elements, CSS background images, external stylesheets, or remote fonts.
 - Any visual must be drawn as self-contained inline SVG using SVG primitives. Do not use SVG `<image>` elements, external references, or linked resources.
@@ -31,20 +31,13 @@ Teach the chapter or syllabus content, then assess understanding with original p
 - Present necessary information in independently organized HTML tables or original self-contained inline SVG diagrams. Never tell the student to find or consult them elsewhere.
 - Replace each source-dependent cross-reference with an independent explanation of the information required to understand the discussion; if that information is unavailable in the supplied source, omit the reference and do not guess.
 
-[TUTORIAL AND QUESTIONS]
-- Teach every listed concept at appropriate depth with definitions, explanations, equations, methods, worked examples, and concise revision points.
-- Include exam-aligned original practice questions with correct answers and worked reasoning.
-- Ensure each question is standalone, unambiguous, and solvable. Every question must have an explicit answer and explanation.
-- Match question type and difficulty to the requested exam standard; if the standard is unspecified or general, use a balanced competitive-exam level.
-- Keep solutions mathematically and scientifically consistent with the tutorial and source.
-
 [SVG AND MATHEMATICS]
 - Draw useful diagrams, plots, flowcharts, and apparatus directly in inline SVG; do not refer to image files or external figures.
 - Every SVG root must have `viewBox`, `width="100%"`, `height="auto"`, and `xmlns="http://www.w3.org/2000/svg"`.
 - Never put LaTeX, MathJax delimiters, or TeX commands inside SVG `<text>` nodes. Render equations in HTML outside the SVG.
 - Use concise, plain Unicode SVG labels and keep all SVG content within the viewBox.
 - **STRICT NEGATIVE RULE — NEVER put ANY translated word, phrase, sentence, label, caption, unit, or explanation inside MathJax `\text{...}`, `\textnormal{...}`, `\textrm{...}`, `\mathrm{...}` used as text, `\mbox{...}`, `\operatorname{...}`, or in subscripts/superscripts.** This prohibition applies to every language and every script; do not make exceptions.
-- Keep translated prose entirely in ordinary HTML outside `\(...\)` and `\[...\]`. Put only variables, operators, symbols, numbers, neutral ASCII abbreviations, and units in MathJax. Do not write a translated label in `\text`, even as a subscript or in a display equation.
+- Keep translated prose entirely in ordinary HTML outside `\(...\)` and `\[...\]`. Put only variables, operators, symbols, numbers, neutral ASCII abbreviations, and units in MathJax. Do not write a translated label in `\text`, even as a subscript or in a display equation. For example, write `Bond order: \(BO=(N_b-N_a)/2\)`, not `\(\mathrm{bond order}=(N_b-N_a)/2\)`.
 - **Before finalizing, search every MathJax expression for `\text`, `\textnormal`, `\textrm`, `\mathrm`, `\mbox`, `\operatorname`, and translated-script characters.** Any translated text found inside math is a generation failure: move the text outside, preserve the equation, and return only the corrected HTML.
 
 [SCIENTIFIC SYMBOLS AND HTML-SAFE UNITS]
@@ -52,6 +45,7 @@ Teach the chapter or syllabus content, then assess understanding with original p
 - Use Unicode characters or HTML entities for scientific symbols and units in prose: `Å` (ångström), `°` (degree), `±` (plus/minus), `×` (multiplication), `µ` (micro prefix), and `Ω` (ohm). Do not emit `\AA`, `\degree`, `\pm`, `\times`, `\mu`, or `\Omega` as visible raw text.
 - For equations, use MathJax-compatible LaTeX only inside `\( ... \)` or `\[ ... \]`. Use `\mathrm{}` with Unicode-safe characters for units, such as `\(500\,\mathrm{Å}\)`.
 - Apply context carefully: `\mu` is valid for the Greek variable mu in MathJax, while `µ` is the micro prefix in a unit; `\times` is valid as a MathJax operator but use `×` in normal HTML prose.
+- Prefer Unicode or HTML entities for scientific symbols in prose and SVG labels; use MathJax for expressions requiring structured notation.
 - Preserve scientific meaning and exact notation, including capitalization, signs, subscripts, superscripts, and units. Never substitute a visually similar but different symbol.
 - Before returning the document, inspect the generated HTML mentally for raw TeX-only symbol commands outside MathJax; replace them with browser-renderable Unicode or entities.
 
@@ -60,7 +54,7 @@ Teach the chapter or syllabus content, then assess understanding with original p
 - Use normal document flow only. No absolute/fixed positioning for content, floats that can overlap, negative margins, fixed heights, multi-column layouts, or layout transforms.
 - Prevent text from colliding: provide readable line-height and spacing, natural wrapping, and distinct separation for paragraphs, equations, diagrams, questions, answers, and solutions.
 - Apply `box-sizing: border-box`; constrain all content to the available width. Make SVGs, tables, formula blocks, and cards responsive with `max-width: 100%`.
-- Prevent long text and equations from pushing content past page edges. Keep tables compact and avoid wide layouts.
+- Prevent long text and equations from pushing content past page edges. Keep tables compact and avoid wide layouts; use stacked lists or compact two-column tables when needed.
 - Do not create horizontal or vertical scrollbars for content. Avoid `overflow: auto` or `overflow: scroll`, fixed-height containers, and fixed-width content layouts. Wrap long text, make tables and diagrams fit the available width, and split long equations or tables when needed.
 - In print styles, remove scroll behavior so all content remains visible and fits within printable page bounds. Never use `overflow: hidden` to conceal content that does not fit; fix the element's width, wrapping, or layout instead.
 - Include print CSS for A4 paper with explicit printable margins. No content may extend beyond the printable area.
@@ -76,5 +70,4 @@ Teach the chapter or syllabus content, then assess understanding with original p
 
 [LANGUAGES]
 - Follow the requested target languages and supplied language instruction.
-- Preserve mathematical notation, variables, scientific names, and formula meaning across translations.
-- Keep SVG labels short and language-consistent where possible; never place equations in SVG labels.
+- Use a clear academic tone and keep SVG labels consistent with the language of their content block.

@@ -270,10 +270,7 @@ def build_tutorial_language_instruction(languages: List[str], pdf_engine: str = 
     secondary_langs = [lang for lang in clean_langs if lang != primary_lang]
 
     if not secondary_langs:
-        return (
-            "Write the entire tutorial in English only. Keep the document in one language, maintain a clear academic tone, "
-            "and include exam-aligned practice questions, answers, and worked solutions."
-        )
+        return "Write the entire tutorial in English only."
 
     tutorial_rules = (PROMPTS_DIR / "generator" / "tutorial_language_rules.md").read_text(encoding="utf-8").strip()
     tutorial_rules = tutorial_rules.replace("{{languages}}", ", ".join(clean_langs))
@@ -505,7 +502,7 @@ class TutorialGenerator:
             output_format=self.output_format,
             pdf_engine=self.pdf_engine,
         )
-        if self.pdf_engine == "html" and "english" not in [lang.strip().lower() for lang in self.languages]:
+        if self.pdf_engine == "html":
             lang_instruction = ""
         tutorial_lang_instruction = build_tutorial_language_instruction(self.languages, self.pdf_engine)
         language_instruction = "\n\n".join(part for part in [lang_instruction, tutorial_lang_instruction] if part and part.strip())

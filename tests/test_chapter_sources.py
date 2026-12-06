@@ -398,23 +398,38 @@ class ChapterSourceTests(unittest.TestCase):
             source.write_text(SYLLABUS, encoding="utf-8")
             for standard, title in (("jee-advanced", "JEE Advanced"), ("jee_main", "JEE Main"),
                                     ("wbjee", "WBJEE"), ("neet_ug", "NEET UG")):
-                with self.subTest(standard=standard):
-                    requests = []
-                    generator = TutorialGenerator(
-                        communicator=SimpleNamespace(generate=lambda **kwargs: requests.append(kwargs) or
-                            tutorial_html(("english", "bengali"))),
-                        ocr_engine=object(), languages=["english", "bengali"], standards=standard,
-                    )
-                    def render(result, directory, stem, *args, **kwargs):
-                        path = directory / (stem + ".html")
-                        path.write_text(result, encoding="utf-8")
-                        return path
-                    generator.renderer = SimpleNamespace(render_html=render)
-                    generator.process_file(source, root / standard)
-                    prompt = requests[0]["contents"].text
-                    self.assertIn(f"Difficulty is relative to {title}", prompt)
-                    self.assertIn("at least six substantive worked examples and fifteen", prompt)
-                    self.assertIn("at least six distinct examples and fifteen distinct questions per language", prompt)
+                for languages in (["english"], ["english", "bengali"], ["bengali"]):
+                    with self.subTest(standard=standard, languages=languages):
+                        requests = []
+                        generator = TutorialGenerator(
+                            communicator=SimpleNamespace(generate=lambda **kwargs: requests.append(kwargs) or
+                                tutorial_html(languages)),
+                            ocr_engine=object(), languages=languages, standards=standard,
+                        )
+                        def render(result, directory, stem, *args, **kwargs):
+                            path = directory / (stem + ".html")
+                            path.write_text(result, encoding="utf-8")
+                            return path
+                        generator.renderer = SimpleNamespace(render_html=render)
+                        generator.process_file(source, root / standard)
+                        prompt = requests[0]["contents"].text
+                        system = requests[0]["system_instruction"]
+                        combined = system + "\n" + prompt
+                        self.assertIn(f"Difficulty is relative to {title}", prompt)
+                        self.assertEqual(combined.count("# Tutorial teaching contract"), 1)
+                        self.assertEqual(combined.count("at least six substantive worked examples and fifteen"), 1)
+                        self.assertEqual(combined.count("STRICT NEGATIVE RULE"), 1)
+                        self.assertEqual(combined.count("[ORIGINALITY AND SOURCE USE]"), 1)
+                        self.assertNotIn("# Originality and Source Use", prompt)
+                        self.assertNotIn("LANGUAGE & FORMAT LAWS", prompt)
+                        self.assertIn('data-tutorial-kind="concept"', prompt)
+                        self.assertIn('data-tutorial-part="answer"', prompt)
+                        self.assertIn('data-tutorial-part="solution"', prompt)
+                        self.assertIn("- Generated Document: HTML\n- Final Artifacts: HTML", prompt)
+                        self.assertEqual("Compare each translated block claim by claim" in prompt, len(languages) > 1)
+                        if languages == ["english"]:
+                            self.assertEqual(prompt.count("Write the entire tutorial in English only."), 1)
+                            self.assertNotIn("বিকর্ষণ", combined)
 
     def test_chapter_question_exam_spec_selects_profile_and_rejects_conflict(self):
         from academic_content_pipeline.content_processors import QuestionGenerator
@@ -616,8 +631,8 @@ class ChapterSourceTests(unittest.TestCase):
             self.assertIn('data-tutorial-kind="concept"', prompt)
             self.assertIn("state the assumptions and range of validity", prompt)
             self.assertIn("only when answering it actually assesses that item", prompt)
-            self.assertIn("STRICT NEGATIVE RULE", prompt)
-            self.assertIn("NEVER put ANY translated word", prompt)
+            self.assertIn("STRICT NEGATIVE RULE", requests[0]["system_instruction"])
+            self.assertIn("NEVER put ANY translated word", requests[0]["system_instruction"])
             self.assertIn("- Generated Document: HTML\n- Final Artifacts: HTML", prompt)
             self.assertNotIn("numerical, assertion-reason, or matching", prompt)
 

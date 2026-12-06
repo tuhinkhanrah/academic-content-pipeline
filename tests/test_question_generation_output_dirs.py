@@ -1338,8 +1338,8 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
                     batch = request["contents"]
                     self.assertIn("[ORIGINALITY AND SOURCE USE]", system)
                     self.assertIn("do not trace or imitate", system)
-                    self.assertIn("# Originality and Source Use", batch.text)
-                    self.assertIn("Invent fresh scenarios and numerical values", batch.text)
+                    self.assertNotIn("# Originality and Source Use", batch.text)
+                    self.assertIn("new scenarios and numerical values", system)
                     self.assertIn("Chapter concepts", batch.text)
                     self.assertEqual(len(batch.images), 1 if suffix == ".pdf" else 0)
                     if suffix == ".pdf":
