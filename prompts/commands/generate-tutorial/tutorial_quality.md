@@ -11,7 +11,7 @@
 
 # Suggested content order
 1. Title, exam context, learning objectives and overview.
-2. Concepts, definitions, equations and methods, with worked examples alongside the relevant concepts or grouped together.
+2. Detailed theory and concepts: explain each syllabus concept step by step, starting with intuition and definitions, then develop the underlying principles, reasoning, equations and methods. Explain how and why they work, their conditions and limitations, relevant variations, exceptions and misconceptions. Connect related ideas and use examples or diagrams where they aid understanding. Provide enough depth to learn the topic without relying on a summary or external source, while staying within the requested exam level and syllabus scope. Place worked examples alongside the relevant concepts or group them together.
 3. Exam-style practice questions with answers and worked solutions.
 4. Common pitfalls and concise revision recap.
 5. Coverage checklist mapping concepts to the tutorial's teaching and practice sections.

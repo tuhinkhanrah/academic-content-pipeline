@@ -6,8 +6,9 @@
 
 ### Generation Constraints:
 - Number of Questions: {{question_count}}
-{{question_count_contract}}
-- Difficulty Breakdown: {{difficulty_mix}}
+{{question_count_contract}}- Difficulty Distribution:
+  {{difficulty_mix}}
+- Exact Difficulty Quotas:
 {{difficulty_count_contract}}
 - Target Languages: {{languages}}
 - Target Standards: {{standards}}

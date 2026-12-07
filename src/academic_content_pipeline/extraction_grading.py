@@ -12,6 +12,7 @@ from typing import Any
 
 from .chapter_sources import load_yaml
 from .grading_rules import grading_rule
+from .prompt_sections import prompt_fragment
 
 logger = logging.getLogger(__name__)
 
@@ -204,14 +205,12 @@ def _set_unique(question: ET.Element, tag: str, value: str) -> None:
 def extraction_grading_instructions(profile: dict[str, Any]) -> str:
     sections = sorted(profile["sections"])
     lines = [
-        "## Machine-readable extraction grading contract",
-        "For each question include exactly one Moodle tag grading-policy:policy-N from the list below.",
-        "Assign the policy matching the source subject and section. Do not guess missing or ambiguous rules.",
-        "Emit native multichoice or numerical XML, preserve source option order, and identify all proposed correct "
-        "choices with positive fractions totaling 100, or numerical answers with explicit tolerances.",
-        "The pipeline applies the policy; do not emit custom grading fields or claim that answers are verified.",
-        "For bonus-all, answer metadata does not establish a correct key; if usable answer metadata is unavailable, "
-        "flag the question as grading:unsupported instead of inventing it.",
+        prompt_fragment("shared/grading/runtime_fragments.md", "extraction-contract-heading"),
+        prompt_fragment("shared/grading/runtime_fragments.md", "extraction-policy-tag"),
+        prompt_fragment("shared/grading/runtime_fragments.md", "extraction-policy-assignment"),
+        prompt_fragment("shared/grading/runtime_fragments.md", "extraction-answer-format"),
+        prompt_fragment("shared/grading/runtime_fragments.md", "extraction-finalization"),
+        prompt_fragment("shared/grading/runtime_fragments.md", "extraction-bonus"),
     ]
     for index, name in enumerate(sections, 1):
         lines.append(f"- grading-policy:policy-{index}: section={json.dumps(name, ensure_ascii=False)}, "
@@ -219,12 +218,11 @@ def extraction_grading_instructions(profile: dict[str, Any]) -> str:
     if "questions" in profile:
         identities = {key: entry["section"] for key, entry in profile["questions"].items()}
         lines.extend([
-            "Include exactly one Moodle tag source-question:KEY, where KEY is the matching reviewed source "
-            "identity below. Distinguish subjects with repeated question numbers. Do not use idnumber for this.",
+            prompt_fragment("shared/grading/runtime_fragments.md", "reviewed-source-identities"),
             "Reviewed source identities and sections: " + json.dumps(identities, ensure_ascii=False, sort_keys=True),
         ])
     else:
-        lines.append("The answer key is unreviewed. Preserve review:required and flag unsupported cases.")
+        lines.append(prompt_fragment("shared/grading/runtime_fragments.md", "unreviewed-key"))
     return "\n".join(lines)
 
 
@@ -237,27 +235,9 @@ def _add_moodle_tag(question: ET.Element, value: str) -> None:
     ET.SubElement(ET.SubElement(container, "tag"), "text").text = value
 
 
-MARKDOWN_GRADING_INSTRUCTIONS = """
-## Grading policy tags from the Markdown profile
-For each question use the matching scoped Scheme N, including any question-specific
-override, and include exactly one tag grading-policy:policy-N.
-For a rule that is fully stated and exactly expressible, also include:
-grading-mode:MODE, grading-correct:NUMBER, grading-incorrect:NUMBER and
-grading-unanswered:NUMBER. MODE must be single-choice, numerical,
-proportional-multiple-choice, conditional-multiple-choice, exact-multiple-choice,
-or bonus-all. For conditional-multiple-choice also include
-grading-partial-per-correct:NUMBER. Use decimal numbers (not fractions).
-The program currently recognizes conditional partial credit only for the
-four-option +4/+3/+2/+1 rule; proportional partial credit requires review.
-Bonus scoring must explicitly include blank responses. For multiple-choice identify all proposed
-correct choices with positive fractions totaling 100; for numerical answers
-provide fraction 100 and explicit tolerances. Preserve original option order.
-The program, not AI, sets the final Moodle question type and grading fields.
-Use grading:unsupported instead of a policy if the rule, scope, answer, exception,
-or response format is unclear or cannot be represented exactly. Never infer a
-rule from another section, an unsourced default, an alternative key, or a matrix
-rule. Do not invent a key or scoring parameters. These proposals are unreviewed.
-""".strip()
+MARKDOWN_GRADING_INSTRUCTIONS = prompt_fragment(
+    "shared/grading/runtime_fragments.md", "markdown-policy-tags"
+).strip()
 
 
 def _markdown_schemes(markdown: str) -> dict[int, dict[str, str]]:

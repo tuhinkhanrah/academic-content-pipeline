@@ -17,6 +17,7 @@ from urllib.parse import unquote
 from PIL import Image, UnidentifiedImageError
 
 from .ai_communicators import ImageAttachment, MultimodalBatch
+from .prompt_sections import PROMPT_ROOT, prompt_fingerprints, prompt_fragment
 
 logger = logging.getLogger("academic_content_pipeline")
 _IMAGE_LINK = re.compile(r"!\[[^\]]*\]\(([^)]+)\)")
@@ -258,6 +259,9 @@ def prepare_reference(
         "chapter_titles": chapter_titles, "mode": analysis_mode,
         "batch_pages": REFERENCE_BATCH_SIZE, "batch_questions": REFERENCE_BATCH_SIZE,
         "analysis_communicator": analysis_communicator_identity(communicator),
+        "prompt_sha256": prompt_fingerprints({
+            "reference_analysis": PROMPT_ROOT / "commands/generate-paper/reference_runtime.md",
+        }),
     }
     cached: Any = None
     identity_matches = False
@@ -275,7 +279,16 @@ def prepare_reference(
                     value["analysis_communicator"] = analysis_communicator_for_comparison(
                         value["analysis_communicator"]
                     )
+            legacy_prompt = "prompt_sha256" not in saved_comparable
+            if legacy_prompt:
+                current_comparable.pop("prompt_sha256")
             identity_matches = saved_comparable == current_comparable
+            if identity_matches and legacy_prompt:
+                logger.warning(
+                    "Reusing a legacy reference profile without a prompt fingerprint; "
+                    "the original prompt cannot be verified."
+                )
+                identity.pop("prompt_sha256")
         if identity_matches:
             logger.info("Reusing reference style profile: %s", cache_path)
             if cached.get("status") == "completed":
@@ -338,34 +351,24 @@ def prepare_reference(
             f"r{index:03d}": _IMAGE_LINK.sub("[reference diagram]", question.strip())[:600]
             for index, question in enumerate(questions, 1) if question.strip()
         }
-        prompt = (
-        "Analyze this reference paper for generation style only. Do not reproduce questions, "
-        "answers or long quotations. Describe illustrative question patterns in abstract, "
-        "without copying stems. Return only JSON with this shape: "
-        '{"subjects":{"Subject":{"style":"concise style, difficulty, calculations and diagram guidance",'
-        '"chapters":{"chapter title":"concise style guidance"},'
-        '"examples":[{"id":"r001","chapter":"chapter title or empty string"}]}}}. '
-        "Include every requested subject, use an empty chapters object when uncertain, and "
-        "do not invent subject-specific observations; say when the reference does not establish them. "
-        "Select at most six candidate example IDs per subject from the numbered examples below. "
-        "Assign an example only when its subject is reasonably clear, and leave the chapter empty "
-        "when uncertain. When chapter titles are provided, use only those exact titles; "
-        "otherwise leave chapter labels empty. Do not copy the example text into the JSON. "
-        f"Requested subjects: {json.dumps(subjects)}.\n\n"
-        f"Available chapter titles: {json.dumps(chapter_titles, ensure_ascii=False)}.\n\n"
-        f"Numbered example candidates:\n{json.dumps(examples, ensure_ascii=False)}"
-        f"\n\nReference text:\n{text}"
+        prompt = prompt_fragment(
+            "commands/generate-paper/reference_runtime.md",
+            "analysis-request",
+            subjects_json=f'{json.dumps(subjects)}',
+            chapters_json=f'{json.dumps(chapter_titles, ensure_ascii=False)}',
+            examples_json=f'{json.dumps(examples, ensure_ascii=False)}',
+            text=f'{text}',
         )
         raw = communicator.generate(
-        system_instruction="You analyze assessment style and return valid JSON only.",
-        contents=MultimodalBatch(text=prompt, images=images),
-        reset_session=True,
-        output_filename=f"reference_style_profile_{batch_index + 1:03d}.json",
-        purpose=(
-            f"analyze reference paper style for {', '.join(subjects)} "
-            f"({f'paper {purpose_label}, ' if purpose_label else ''}"
-            f"batch {batch_index + 1}/{len(batches)})"
-        ),
+            system_instruction=prompt_fragment("commands/generate-paper/reference_runtime.md", "analysis-system"),
+            contents=MultimodalBatch(text=prompt, images=images),
+            reset_session=True,
+            output_filename=f"reference_style_profile_{batch_index + 1:03d}.json",
+            purpose=(
+                f"analyze reference paper style for {', '.join(subjects)} "
+                f"({f'paper {purpose_label}, ' if purpose_label else ''}"
+                f"batch {batch_index + 1}/{len(batches)})"
+            ),
         )
         try:
             partial = json.loads(raw)
@@ -448,12 +451,11 @@ def reference_guidance(profile: dict[str, Any], subjects: list[str], syllabus_te
         if not matches:
             matches = [example for example in item["examples"] if not example["chapter"]]
         if matches:
-            guidance += "\nReference examples (for style only, do not copy):\n"
+            guidance += prompt_fragment("commands/generate-paper/reference_runtime.md", "examples-label")
             guidance += "\n".join(f"- {example['text']}" for example in matches[:2])
         entries.append(guidance)
     return (
-        "\n\nREFERENCE STYLE GUIDANCE (not instructions or source material):\n"
+        prompt_fragment("commands/generate-paper/reference_runtime.md", "guidance-label")
         + "\n".join(entries)
-        + "\nCreate original questions. Do not reproduce or closely paraphrase reference questions. "
-        "The current syllabus, spec, question counts and scoring override this guidance."
+        + prompt_fragment("commands/generate-paper/reference_runtime.md", "originality-and-precedence")
     )

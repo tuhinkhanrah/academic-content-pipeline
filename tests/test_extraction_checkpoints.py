@@ -82,6 +82,76 @@ class FakeCommunicator:
 
 
 class ExtractionCheckpointTests(unittest.TestCase):
+    def test_checkpoint_rule_identity_uses_content_not_filename(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = root / "first.md"
+            second = root / "second.md"
+            first.write_text("same instructions", encoding="utf-8")
+            second.write_text("same instructions", encoding="utf-8")
+            options = dict(communicator=FakeCommunicator(), ocr_engine=FakeOCR())
+            original = QuestionPaperExtractor(**options, rules_dict={"main_prompt": first})
+            moved = QuestionPaperExtractor(**options, rules_dict={"main_prompt": second})
+            saved = original._checkpoint_configuration()
+            self.assertTrue(moved._checkpoint_configuration_matches(saved, moved._checkpoint_configuration()))
+            second.write_text("different instructions", encoding="utf-8")
+            self.assertFalse(moved._checkpoint_configuration_matches(saved, moved._checkpoint_configuration()))
+
+    def test_checkpoint_ignores_rules_unused_by_output_format(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            main = root / "main.md"
+            unused = root / "pdf.md"
+            main.write_text("main", encoding="utf-8")
+            unused.write_text("pdf", encoding="utf-8")
+            extractor = QuestionPaperExtractor(
+                communicator=FakeCommunicator(), ocr_engine=FakeOCR(),
+                rules_dict={"main_prompt": main, "pdf_rules_html": unused},
+            )
+            saved_v2 = extractor._checkpoint_configuration(rules_identity_version=2)
+            saved = extractor._checkpoint_configuration()
+            unused.unlink()
+            current = extractor._checkpoint_configuration()
+            self.assertTrue(extractor._checkpoint_configuration_matches(saved, current))
+            with self.assertRaisesRegex(ValueError, "settings differ"):
+                extractor._require_checkpoint_configuration(saved_v2, current, Path("paper.pdf"), "resume")
+            main.unlink()
+            with self.assertRaises(FileNotFoundError):
+                extractor._checkpoint_configuration()
+
+    def test_version_two_checkpoint_remains_compatible(self):
+        extractor = QuestionPaperExtractor(
+            communicator=FakeCommunicator(), ocr_engine=FakeOCR(),
+            rules_dict={"main_prompt": Path("prompts/commands/extract/neet_ug.md")},
+        )
+        extractor._require_checkpoint_configuration(
+            extractor._checkpoint_configuration(rules_identity_version=2),
+            extractor._checkpoint_configuration(), Path("paper.pdf"), "resume",
+        )
+
+    def test_legacy_checkpoint_matches_only_reconstructed_rules(self):
+        rules = {
+            "main_prompt": Path("prompts/commands/extract/neet_ug.md"),
+            "xml_rules": Path("prompts/shared/core/moodle_xml_rules.md"),
+        }
+        extractor = QuestionPaperExtractor(
+            communicator=FakeCommunicator(), ocr_engine=FakeOCR(), rules_dict=rules,
+        )
+        current = extractor._checkpoint_configuration()
+        saved = dict(current)
+        saved.pop("rules_identity_version")
+        saved.pop("prompt_sha256")
+        saved["rules_sha256"] = hashlib.sha256(json.dumps({
+            "main_prompt": Path("prompts/extractor/neet_ug.md"),
+            "xml_rules": Path("prompts/core/moodle_xml_rules.md"),
+        }, sort_keys=True, default=str).encode()).hexdigest()
+        with self.assertLogs("academic_content_pipeline", level="WARNING") as logs:
+            extractor._require_checkpoint_configuration(saved, current, Path("paper.pdf"), "resume")
+        self.assertIn("without prompt fingerprints", "\n".join(logs.output))
+        saved["rules_sha256"] = "different"
+        with self.assertRaisesRegex(ValueError, "settings differ"):
+            extractor._require_checkpoint_configuration(saved, current, Path("paper.pdf"), "resume")
+
     def test_unreviewed_grading_is_flagged_without_losing_cdata(self):
         xml = ('<quiz><question type="category"><category><text>x</text></category></question>'
                '<question type="multichoice"><questiontext><text><![CDATA[<p>x</p>]]></text>'
@@ -256,7 +326,7 @@ class ExtractionCheckpointTests(unittest.TestCase):
             extractor = self.make_extractor(communicator)
             extractor.use_grading_profile = True
             with patch(
-                "academic_content_pipeline.content_processors.ensure_profile",
+                "academic_content_pipeline.processors.extractor.ensure_profile",
                 side_effect=ValueError("Invalid grading response"),
             ):
                 with self.assertRaisesRegex(ValueError, "Invalid grading response"):
@@ -272,7 +342,7 @@ class ExtractionCheckpointTests(unittest.TestCase):
             profile.parent.mkdir(parents=True)
             profile.write_text("Not enabled", encoding="utf-8")
             extractor = self.make_extractor(FakeCommunicator())
-            with patch("academic_content_pipeline.content_processors.ensure_profile") as ensure:
+            with patch("academic_content_pipeline.processors.extractor.ensure_profile") as ensure:
                 self.run_file(extractor, pdf, root / "output")
             ensure.assert_not_called()
             self.assertIsNone(extractor.grading_profile_markdown)
@@ -298,15 +368,15 @@ class ExtractionCheckpointTests(unittest.TestCase):
 
         with (
             patch(
-                "academic_content_pipeline.content_processors.assemble_prompt_files",
+                "academic_content_pipeline.processors.extractor.assemble_prompt_files",
                 side_effect=assemble_prompt,
             ),
             patch(
-                "academic_content_pipeline.content_processors.build_language_instructions",
+                "academic_content_pipeline.processors.extractor.build_language_instructions",
                 return_value=("language instruction", []),
             ),
             patch(
-                "academic_content_pipeline.content_processors.load_prompt_template",
+                "academic_content_pipeline.processors.extractor.load_prompt_template",
                 return_value="prompt",
             ),
         ):
@@ -453,7 +523,7 @@ class ExtractionCheckpointTests(unittest.TestCase):
                 communicator=communicator, page_check_communicator=FakePageChecker(),
                 ocr_engine=FakeOCR(), batch_size=1, rate_limit_delay=0, use_grading_profile=True,
             )
-            with patch("academic_content_pipeline.content_processors.ensure_profile", return_value=markdown):
+            with patch("academic_content_pipeline.processors.extractor.ensure_profile", return_value=markdown):
                 result = self.run_file(extractor, source, root / "output")
                 questions = ET.parse(result).getroot().findall("question")
                 self.assertEqual(len(questions), 3)
@@ -1040,7 +1110,7 @@ class ExtractionCheckpointTests(unittest.TestCase):
             image.write_bytes(b"diagram data")
             extractor.ocr_engine.pages[1].images = {"diagram": image}
 
-            with patch("academic_content_pipeline.content_processors._repair_malformed_xml") as repair:
+            with patch("academic_content_pipeline.processors.extractor._repair_malformed_xml") as repair:
                 result = self.run_file(extractor, source, output)
 
             repair.assert_not_called()

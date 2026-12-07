@@ -5,6 +5,8 @@ import unicodedata
 from html.parser import HTMLParser
 from pathlib import Path
 
+from .prompt_sections import prompt_section
+from .prompt_paths import canonical_prompt_path
 
 _EXAMS = {
     "wbjee": "wbjee",
@@ -24,26 +26,28 @@ def exam_level_guidance(prompt_root: Path, standard: str) -> str:
     exam = _EXAMS.get(key)
     if not exam:
         return ""
-    return (Path(prompt_root) / "tutorial_exams" / f"{exam}.md").read_text(encoding="utf-8").strip()
+    root = Path(prompt_root)
+    path = (
+        canonical_prompt_path(root / "tutorial_exams" / f"{exam}.md")
+        if root.name == "generator"
+        else root / "exams" / "tutorial" / f"{exam}.md"
+    )
+    return path.read_text(encoding="utf-8").strip()
 
 
 def tutorial_guidance(prompt_root: Path, standard: str) -> str:
     root = Path(prompt_root)
-    common = (root / "tutorial_quality.md").read_text(encoding="utf-8").strip()
+    path = (
+        canonical_prompt_path(root / "tutorial_quality.md")
+        if root.name == "generator"
+        else root / "commands" / "generate-tutorial" / "tutorial_quality.md"
+    )
+    common = path.read_text(encoding="utf-8").strip()
     level = exam_level_guidance(root, standard)
     if level:
-        profile = (
-            "For question formats and difficulty, follow the selected exam profile below; "
-            "do not use generic question formats that conflict with it.\n\n"
-            + level
-        )
+        profile = prompt_section("commands/generate-tutorial/tutorial_runtime.md", "Exam profile", profile=level)
     else:
-        profile = (
-            f"# Tutorial standard: {standard}\n"
-            "Use the supplied standard only. No exam-specific tutorial profile was supplied; "
-            "do not claim a specific exam format without supporting instructions. "
-            "For a general or unspecified standard, use a balanced school-level competitive-exam style."
-        )
+        profile = prompt_section("commands/generate-tutorial/tutorial_runtime.md", "General profile", standard=standard)
     return f"{common}\n\n{profile}"
 
 
@@ -60,18 +64,9 @@ def syllabus_html_contract(items: list[str], languages: list[str]) -> str:
         raise ValueError("Cannot generate a syllabus tutorial without any topics.")
     numbered = "\n".join(f"{index}. {item}" for index, item in enumerate(items, 1))
     requested = ", ".join(dict.fromkeys(language.strip().lower() for language in languages))
-    return f"""# Syllabus coverage and HTML audit markers
-The following numbered items are the mandatory source scope. Each item may contain several concepts: teach and assess all of them.
-{numbered}
-
-For each requested language ({requested}), mark every substantive teaching block, worked example and practice question with one HTML element (section, article or div) using:
-- `data-tutorial-kind="concept"`, `"example"` or `"question"`;
-- `data-tutorial-id="..."` with a unique, stable ID within its kind and language;
-- `data-tutorial-language="..."` using the exact lowercase language name from the list above;
-- for concepts and questions, `data-syllabus-items="1,2"` listing the applicable item numbers.
-
-Use the same kind, ID and item numbers for corresponding blocks in every language. Do not nest marked blocks. Each question must contain nonempty elements marked `data-tutorial-part="answer"` and `data-tutorial-part="solution"` inside its question block. Each item must be mapped to at least one substantive concept block and one practice question in every language. For compound items, cover each concept separately in the coverage checklist, even when several concepts share an item number.
-"""
+    return prompt_section(
+        "commands/generate-tutorial/tutorial_runtime.md", "Syllabus contract", items=numbered, languages=requested
+    ) + "\n"
 
 
 class _TutorialParser(HTMLParser):
@@ -196,13 +191,17 @@ def validate_tutorial_math_html(html: str) -> None:
         )
 
 
-def validate_syllabus_html(html: str, items: list[str], languages: list[str]) -> None:
+def validate_html_document(html: str) -> None:
     if not re.match(r"\s*<!doctype\s+html\s*>", html, re.IGNORECASE) or not re.search(
         r"</html\s*>\s*$", html, re.IGNORECASE
     ) or not all(re.search(pattern, html, re.IGNORECASE) for pattern in (
         r"<html(?:\s|>)", r"<head(?:\s|>)", r"</head\s*>", r"<body(?:\s|>)", r"</body\s*>",
     )):
         raise ValueError("Tutorial must be a complete HTML5 document.")
+
+
+def validate_syllabus_html(html: str, items: list[str], languages: list[str]) -> None:
+    validate_html_document(html)
     parser = _TutorialParser()
     parser.feed(html)
     expected_languages = list(dict.fromkeys(language.strip().lower() for language in languages))
@@ -250,3 +249,16 @@ def validate_syllabus_html(html: str, items: list[str], languages: list[str]) ->
             errors.append(f"{language}: block IDs or item mappings differ between languages")
     if errors:
         raise ValueError("Tutorial structural audit failed: " + "; ".join(errors))
+
+
+def validate_tutorial_blocks_preserved(original: str, corrected: str) -> None:
+    def block_ids(html: str) -> set:
+        parser = _TutorialParser()
+        parser.feed(html)
+        return {
+            (block["language"], block["kind"], block["id"])
+            for block in parser.blocks
+        }
+
+    if block_ids(original) != block_ids(corrected):
+        raise ValueError("Tutorial correction changed block IDs or languages.")

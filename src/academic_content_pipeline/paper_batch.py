@@ -25,13 +25,16 @@ from .chapter_generation import (
     group_chapters,
     parse_syllabus_chapters,
 )
-from .content_processors import build_generated_output_stem
+from .processors.shared import build_generated_output_stem
 from .moodle_categories import set_moodle_category
 from .pipeline_utils import configuration_differences
+from .prompt_sections import PROMPT_ROOT, prompt_fingerprints
+from .prompt_paths import canonical_prompt_path, legacy_prompt_paths_in_text
 from .reference_paper import (
     REFERENCE_BATCH_SIZE, analysis_communicator_for_comparison, analysis_communicator_identity, prepare_reference,
     prepare_reference_storage, reference_fingerprint,
 )
+from .prompt_sections import prompt_fragment
 
 logger = logging.getLogger("academic_content_pipeline")
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
@@ -106,9 +109,9 @@ def _repository_relative_path_from_text(value: str) -> Optional[str]:
         relative_parts = parts[index + 1 :]
         if not relative_parts:
             return "."
-        candidate = REPOSITORY_ROOT.joinpath(*relative_parts)
+        candidate = canonical_prompt_path(REPOSITORY_ROOT.joinpath(*relative_parts))
         if candidate.exists():
-            return PurePosixPath(*relative_parts).as_posix()
+            return candidate.relative_to(REPOSITORY_ROOT).as_posix()
 
     for index in range(len(parts) - 1):
         if (
@@ -223,7 +226,7 @@ def _portable_manifest_value(value: Any) -> Any:
 
 def _resolve_input_path(value: str | Path, relative_to: Path) -> Path:
     """Resolve current or stale checkout-absolute spec paths portably."""
-    candidate = Path(value).expanduser()
+    candidate = canonical_prompt_path(Path(value).expanduser())
     if _absolute_path_parts(str(value)) is not None:
         if candidate.is_file():
             return candidate.resolve()
@@ -493,7 +496,12 @@ def _subject_generation_specs(
                 )
             ]
             subject_profile["global_instructions"].append(
-                f"Generate exactly {question_count} questions for {subject_name}."
+                prompt_fragment(
+                    "commands/generate-paper/paper_batch_runtime.md",
+                    "subject-count",
+                    question_count=f'{question_count}',
+                    subject_name=f'{subject_name}',
+                )
             )
             exam_profile = subject_profile.get("exam")
             if isinstance(exam_profile, dict):
@@ -710,17 +718,13 @@ def _chapter_plan_prompt(
         f"### {chapter['id']} — {chapter['title']}\n{chapter['content']}"
         for chapter in chapters
     )
-    return (
-        "Create a proposed chapter-level question allocation for a competitive-exam "
-        "mock paper. Use the complete syllabus below to judge each chapter's breadth "
-        "and question potential. This is a reasoned allocation, not an official "
-        "historical weighting. Allocate integer question counts; a chapter may receive "
-        "zero only when its scope does not support a suitable question. Every listed "
-        "chapter ID must appear exactly once, and counts must sum exactly to "
-        f"{total_questions}. Return only JSON in this shape: "
-        '{"chapters":[{"id":"chapter-id","questions":2}]}.\n\n'
-        f"Subject: {subject_name}\nTotal questions: {total_questions}\n\n"
-        f"Complete syllabus chapters:\n{chapter_text}"
+    return prompt_fragment(
+        "commands/generate-paper/paper_batch_runtime.md",
+        "chapter-plan-request",
+        total_questions=f'{total_questions}',
+        subject_name=f'{subject_name}',
+        total_questions_2=f'{total_questions}',
+        chapter_text=f'{chapter_text}',
     )
 
 
@@ -804,8 +808,12 @@ def _build_chapter_generation_units(
                 )
             ]
             profile["global_instructions"].append(
-                f"Generate exactly {group_count} questions for {subject['name']} "
-                "using only the chapter quotas specified in the user request."
+                prompt_fragment(
+                    "commands/generate-paper/paper_batch_runtime.md",
+                    "group-count",
+                    group_count=f'{group_count}',
+                    subject_name=f"{subject['name']}",
+                )
             )
 
         section_marks = sum(
@@ -1002,6 +1010,29 @@ class PaperBatchRunner:
             ),
             "batch_spec": _portable_configuration_value(batch_spec),
         }
+        prompt_paths = {
+            "paper_batch": PROMPT_ROOT / "commands/generate-paper/paper_batch_runtime.md",
+            "reference": PROMPT_ROOT / "commands/generate-paper/reference_runtime.md",
+            "paper_request": PROMPT_ROOT / "commands/generate-paper/paper_request.md",
+            "subject_scope": PROMPT_ROOT / "commands/generate-paper/subject_scope.md",
+            "assessment_runtime": PROMPT_ROOT / "shared/assessment/runtime_fragments.md",
+            "question_types": PROMPT_ROOT / "shared/assessment/question_type_contract.md",
+            "paper_metadata": PROMPT_ROOT / "shared/assessment/paper_metadata_contract.md",
+            "core_runtime": PROMPT_ROOT / "shared/core/runtime_fragments.md",
+            "language_rules": PROMPT_ROOT / "shared/core/language_rules.md",
+            "grading_runtime": PROMPT_ROOT / "shared/grading/runtime_fragments.md",
+        }
+        rule_files = getattr(self.generator, "_base_rules_dict", {})
+        if isinstance(rule_files, dict):
+            prompt_paths.update({
+                f"rule:{name}": Path(value)
+                for name, value in rule_files.items()
+                if name in {
+                    "main_prompt", "instruction_file", "xml_rules", "reasoning_rules",
+                    "tags_rules", "templates", "pdf_rules", "pdf_rules_html", "pdf_rules_tex",
+                } and value
+            })
+        configuration["prompt_sha256"] = prompt_fingerprints(prompt_paths)
         category_path = getattr(getattr(self.generator, "renderer", None), "category_path", None)
         if category_path is not None:
             configuration["category_path"] = category_path
@@ -1045,6 +1076,15 @@ class PaperBatchRunner:
         result = copy.deepcopy({
             key: value for key, value in configuration.items() if key not in ignored_keys
         })
+        fingerprints = result.get("source_fingerprints")
+        if isinstance(fingerprints, dict):
+            canonical_fingerprints = {}
+            for name, digest in fingerprints.items():
+                canonical_name = str(canonical_prompt_path(name))
+                if canonical_name in canonical_fingerprints and canonical_fingerprints[canonical_name] != digest:
+                    raise ValueError(f"Conflicting source fingerprints for {canonical_name}.")
+                canonical_fingerprints[canonical_name] = digest
+            result["source_fingerprints"] = canonical_fingerprints
         if "analysis_communicator" in result:
             result["analysis_communicator"] = analysis_communicator_for_comparison(
                 result["analysis_communicator"]
@@ -1062,6 +1102,32 @@ class PaperBatchRunner:
                 for paper in batch_spec["papers"]
             ]
         return result
+
+    @staticmethod
+    def _normalize_legacy_spec_fingerprints(
+        saved: Dict[str, Any], current: Dict[str, Any]
+    ) -> None:
+        saved_sources = saved.get("source_fingerprints")
+        current_sources = current.get("source_fingerprints")
+        if not isinstance(saved_sources, dict) or not isinstance(current_sources, dict):
+            return
+        for name, saved_digest in saved_sources.items():
+            if name not in current_sources or saved_digest == current_sources[name]:
+                continue
+            path = (REPOSITORY_ROOT / name).resolve()
+            if (
+                not path.is_relative_to(REPOSITORY_ROOT.resolve())
+                or path.suffix.casefold() not in {".yaml", ".yml"}
+                or not path.is_file()
+            ):
+                continue
+            if _sha256_file(path) != current_sources[name]:
+                continue
+            content = path.read_text(encoding="utf-8")
+            legacy = legacy_prompt_paths_in_text(content)
+            if legacy != content and hashlib.sha256(legacy.encode("utf-8")).hexdigest() == saved_digest:
+                saved_sources[name] = current_sources[name]
+                logger.info("Verified legacy prompt paths in batch source %s.", name)
 
     @staticmethod
     def _scope_items(
@@ -1257,6 +1323,15 @@ class PaperBatchRunner:
                 if isinstance(manifest, dict)
                 else None
             )
+            if isinstance(saved_configuration, dict) and "prompt_sha256" not in saved_configuration:
+                logger.warning(
+                    "Resuming a legacy paper batch without prompt fingerprints; "
+                    "the original prompts cannot be verified."
+                )
+                configuration.pop("prompt_sha256", None)
+                configuration_sha256 = hashlib.sha256(
+                    json.dumps(configuration, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+                ).hexdigest()
             normalized_saved_configuration = (
                 _portable_configuration_value(saved_configuration)
                 if isinstance(saved_configuration, dict)
@@ -1280,6 +1355,10 @@ class PaperBatchRunner:
                 else None
             )
             current_configuration = self._checkpoint_configuration_for_resume(current_configuration)
+            if saved_compatible_configuration is not None:
+                self._normalize_legacy_spec_fingerprints(
+                    saved_compatible_configuration, current_configuration
+                )
             same_configuration_except_count = (
                 saved_compatible_configuration is not None
                 and saved_compatible_configuration == current_configuration
@@ -1536,9 +1615,10 @@ class PaperBatchRunner:
                         for attempt in range(1, CHAPTER_PLAN_ATTEMPTS + 1):
                             raw_plan = analysis_communicator.generate(
                                 system_instruction=(
-                                    "You are an exam-paper blueprint planner. Return only "
-                                    "valid JSON matching the requested chapter allocation "
-                                    "schema. Do not write questions."
+                                    prompt_fragment(
+                                        "commands/generate-paper/paper_batch_runtime.md",
+                                        "chapter-plan-system",
+                                    )
                                 ),
                                 contents=retry_prompt,
                                 reset_session=True,
@@ -1564,10 +1644,14 @@ class PaperBatchRunner:
                                         f"failed validation after {CHAPTER_PLAN_ATTEMPTS} attempts: {exc}"
                                     ) from exc
                                 retry_prompt = (
-                                    f"{prompt}\n\nThe previous allocation failed validation: {exc}\n"
-                                    f"Previous response:\n{raw_plan}\n\n"
-                                    "Correct the allocation and return the complete JSON object. "
-                                    f"The counts must sum to exactly {subject['question_count']}."
+                                    prompt_fragment(
+                                        "commands/generate-paper/paper_batch_runtime.md",
+                                        "chapter-plan-retry",
+                                        prompt=f'{prompt}',
+                                        exc=f'{exc}',
+                                        raw_plan=f'{raw_plan}',
+                                        question_count=f"{subject['question_count']}",
+                                    )
                                 )
                     manifest["chapter_plans"][plan_key] = chapter_counts
                     self._write_manifest(manifest_path, manifest)
@@ -1686,14 +1770,16 @@ class PaperBatchRunner:
                 )
                 artifact_stem = f"{output_stem}_test_{item['test_index']:03d}_{item['paper_id']}"
                 additional_prompt = (
-                    f"\n\nBATCH GENERATION REQUIREMENTS:\n"
-                    f"- This is test set {item['test_index']} of {test_count}, "
-                    f"paper '{item['paper_id']}'. Follow this paper specification exactly.\n"
-                    "- Generate novel questions; do not copy or paraphrase any previously "
-                    "used question stems listed below.\n"
+                    prompt_fragment(
+                        "commands/generate-paper/paper_batch_runtime.md",
+                        "batch-originality",
+                        test_index=f"{item['test_index']}",
+                        test_count=f'{test_count}',
+                        paper_id=f"{item['paper_id']}",
+                    )
                 )
                 if used_summaries:
-                    additional_prompt += "\nPreviously used question stems:\n"
+                    additional_prompt += prompt_fragment("commands/generate-paper/paper_batch_runtime.md", "previous-stems-label")
                     additional_prompt += "\n".join(
                         f"- {summary[:240]}" for summary in used_summaries[-40:]
                     )
@@ -1763,25 +1849,27 @@ class PaperBatchRunner:
                         encoding="utf-8",
                     )
                     subject_prompt = (
-                        f"{additional_prompt}\n"
-                        f"- Generate exactly {unit['question_count']} questions for "
-                        f"{unit['name']} only; do not generate questions for other subjects.\n"
+                        prompt_fragment(
+                            "commands/generate-paper/paper_batch_runtime.md",
+                            "subject-only",
+                            additional_prompt=f'{additional_prompt}',
+                            question_count=f"{unit['question_count']}",
+                            subject_name=f"{unit['name']}",
+                        )
                     )
                     if raw_response is None and len(attempt_list) > 1:
                         previous_attempt = attempt_list[-2]
                         if previous_attempt.get("invalid_unit") == unit["token"]:
                             subject_prompt += (
-                                "\nThe previous response for this group contained malformed "
-                                f"XML: {previous_attempt['error']}. Produce a complete "
-                                "replacement and strictly validate and correct its XML "
-                                "before sending it.\n"
+                                prompt_fragment(
+                                    "commands/generate-paper/paper_batch_runtime.md",
+                                    "group-xml-retry",
+                                    error=f"{previous_attempt['error']}",
+                                )
                             )
                     if unit.get("chapters"):
                         subject_prompt += (
-                            "- Assign questions to chapters exactly as listed below. "
-                            "For every question, set its Moodle <name><text> to start "
-                            "with the exact chapter ID in square brackets, e.g. "
-                            "[ch001-example] Question title.\n"
+                            prompt_fragment("commands/generate-paper/paper_batch_runtime.md", "chapter-tagging")
                         )
                         subject_prompt += "\nChapter quotas:\n"
                         subject_prompt += "\n".join(

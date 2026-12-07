@@ -43,12 +43,10 @@ from academic_content_pipeline.ai_communicators import (
     SingleShotBackend,
     create_genai_client,
 )
-from academic_content_pipeline.content_processors import (
-    PaperGenerator,
-    QuestionGenerator,
-    QuestionPaperExtractor,
-    TutorialGenerator,
-)
+from academic_content_pipeline.processors.extractor import QuestionPaperExtractor
+from academic_content_pipeline.processors.paper import PaperGenerator
+from academic_content_pipeline.processors.questions import QuestionGenerator
+from academic_content_pipeline.processors.tutorial import TutorialGenerator
 from academic_content_pipeline.paper_batch import PaperBatchRunner, is_batch_paper_spec
 from academic_content_pipeline.grading_profiles import add_grading_profile_options
 from academic_content_pipeline.reference_paper import parse_reference_arguments
@@ -64,6 +62,7 @@ from academic_content_pipeline.moodle_categories import (
 from academic_content_pipeline.moodle_combiner import rebuild_combined_xml
 from academic_content_pipeline.pipeline_utils import compile_html_to_pdf, setup_logger
 from academic_content_pipeline.resource_paths import resource_path
+from academic_content_pipeline.prompt_paths import canonical_prompt_path
 from academic_content_pipeline.template_tools import (
     DEFAULT_MANIFEST_PATH,
     DEFAULT_TEMPLATE_DIR,
@@ -107,15 +106,15 @@ def resolve_default_extractor_prompt(standards: str, output_format: str, pdf_eng
     """Return the correct built-in extractor prompt for the selected standard and output format."""
     standard_name = str(standards or "general").strip().lower().replace("_", " ")
     if output_format != "xml":
-        return Path("prompts/extractor") / pdf_engine / "extractor.md"
+        return Path("prompts/commands/extract") / pdf_engine / "extractor.md"
 
     prompt_map = {
-        "neet": Path("prompts/extractor/neet_ug.md"),
-        "neet ug": Path("prompts/extractor/neet_ug.md"),
-        "neet_ug": Path("prompts/extractor/neet_ug.md"),
-        "wbjee": Path("prompts/extractor/wbjee.md"),
-        "jee main": Path("prompts/extractor/jee_main.md"),
-        "jee advanced": Path("prompts/extractor/jee_advanced.md"),
+        "neet": Path("prompts/commands/extract/neet_ug.md"),
+        "neet ug": Path("prompts/commands/extract/neet_ug.md"),
+        "neet_ug": Path("prompts/commands/extract/neet_ug.md"),
+        "wbjee": Path("prompts/commands/extract/wbjee.md"),
+        "jee main": Path("prompts/commands/extract/jee_main.md"),
+        "jee advanced": Path("prompts/commands/extract/jee_advanced.md"),
     }
 
     candidates = [standard_name, standard_name.replace(" ", "_")]
@@ -127,7 +126,7 @@ def resolve_default_extractor_prompt(standards: str, output_format: str, pdf_eng
         if key in standard_name or standard_name in key:
             return path
 
-    return Path("prompts/extractor/neet_ug.md")
+    return Path("prompts/commands/extract/neet_ug.md")
 
 
 def collect_translation_inputs(
@@ -199,17 +198,17 @@ def add_common_options(parser: argparse.ArgumentParser) -> None:
     # Core system prompt files
     parser.add_argument("--prompt", type=Path, default=None, help="Path to the main prompt/exam profile markdown.")
     parser.add_argument("--instruction-file", type=Path, default=None, help="Path to exam instruction file.")
-    parser.add_argument("--xml-rules", type=Path, default="prompts/core/moodle_xml_rules.md")
-    parser.add_argument("--xml-extraction-rules", type=Path, default="prompts/core/moodle_xml_extraction_rules.md")
-    parser.add_argument("--tags-rules", type=Path, default="prompts/core/naming_and_tags_rules.md")
-    parser.add_argument("--templates", type=Path, default="prompts/core/moodle_xml_templates.md")
+    parser.add_argument("--xml-rules", type=Path, default="prompts/shared/core/moodle_xml_rules.md")
+    parser.add_argument("--xml-extraction-rules", type=Path, default="prompts/shared/core/moodle_xml_extraction_rules.md")
+    parser.add_argument("--tags-rules", type=Path, default="prompts/shared/core/naming_and_tags_rules.md")
+    parser.add_argument("--templates", type=Path, default="prompts/shared/core/moodle_xml_templates.md")
     parser.add_argument("--pdf-rules", type=Path, default=None)
-    parser.add_argument("--pdf-rules-html", type=Path, default="prompts/core/pdf_html_rules.md")
-    parser.add_argument("--pdf-rules-tex", type=Path, default="prompts/core/pdf_tex_rules.md")
+    parser.add_argument("--pdf-rules-html", type=Path, default="prompts/shared/core/pdf_html_rules.md")
+    parser.add_argument("--pdf-rules-tex", type=Path, default="prompts/shared/core/pdf_tex_rules.md")
     parser.add_argument(
         "--reasoning-rules",
         type=Path,
-        default="prompts/core/reasoning_rules.md",
+        default="prompts/shared/core/reasoning_rules.md",
         help="Shared step-by-step reasoning and solution rules.",
     )
     parser.add_argument("--question-types", type=Path, default=resource_path("catalogs/question-types.yaml"), help="Question-type catalog YAML file.")
@@ -238,6 +237,14 @@ def add_category_options(parser: argparse.ArgumentParser) -> None:
         "--repair-invalid-xml", action="store_true",
         help="Attempt AI syntax repair of malformed XML before the existing retry or failure path.",
     )
+
+
+def add_extraction_grading_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--grading-profile", type=Path, default=None,
+        help="Per-paper Moodle scoring profile with a reviewed answer key or explicitly unreviewed answers.",
+    )
+    add_grading_profile_options(parser)
 
 
 def add_task_subparsers(subparser_dest: Any) -> None:
@@ -270,11 +277,7 @@ def add_task_subparsers(subparser_dest: Any) -> None:
         help="Gemini model for instruction-page classification (defaults to --model-name).",
     )
     p_ext.add_argument("--verify-online", action="store_true", help="Verify answers online.")
-    p_ext.add_argument(
-        "--grading-profile", type=Path, default=None,
-        help="Per-paper Moodle scoring profile with a reviewed answer key or explicitly unreviewed answers.",
-    )
-    add_grading_profile_options(p_ext)
+    add_extraction_grading_options(p_ext)
 
     # 2. generate-questions
     p_chap = subparser_dest.add_parser("generate-questions", help="Synthesize practice questions from chapter PDF/Markdown/YAML.")
@@ -361,6 +364,19 @@ def add_task_subparsers(subparser_dest: Any) -> None:
         "--review-tutorial",
         action="store_true",
         help="Run an additional AI review of the generated draft (an extra model request).",
+    )
+    p_tutorial.add_argument(
+        "--fix-tutorial",
+        action="store_true",
+        help="Agent HTML generation: review and correct up to three times before rendering.",
+    )
+    p_tutorial.add_argument(
+        "--fix-existing-html", type=Path, default=None, metavar="HTML",
+        help="Review and correct this existing HTML using --input-file as its chapter source.",
+    )
+    p_tutorial.add_argument(
+        "--resume-tutorial-review", type=Path, default=None, metavar="CHECKPOINT",
+        help="Resume an existing-HTML correction from a saved review checkpoint.",
     )
 
     # 5. generate-paper
@@ -532,6 +548,7 @@ def main():
         help="Gemini model for instruction-page classification (defaults to --model-name).",
     )
     p_direct_ext.add_argument("--verify-online", action="store_true")
+    add_extraction_grading_options(p_direct_ext)
 
     p_direct_chap = top_subparsers.add_parser("generate-questions", help="Synthesize questions from chapter documents.")
     p_direct_chap.add_argument("--mode", choices=["context", "agent", "remote", "batch"], default="context")
@@ -672,6 +689,20 @@ def main():
 
     if task == "generate-papers":
         task = "generate-paper"
+    if task == "generate-tutorial" and args.resume_tutorial_review and not args.fix_existing_html:
+        parser.error("--resume-tutorial-review requires --fix-existing-html.")
+    if task == "generate-tutorial" and (args.fix_tutorial or args.fix_existing_html):
+        if mode != "agent":
+            parser.error("Tutorial correction requires agent mode.")
+        if args.pdf_engine != "html":
+            parser.error("Tutorial correction requires --pdf-engine html.")
+        if args.render_pdf:
+            parser.error("Tutorial correction cannot be combined with --render-pdf.")
+    if task == "generate-tutorial" and args.fix_existing_html:
+        if not args.input_file or args.input_dir:
+            parser.error("--fix-existing-html requires exactly one chapter --input-file.")
+        if args.generate_pdf:
+            parser.error("--fix-existing-html cannot be combined with --generate-pdf; re-render PDF separately.")
     if task == "extract":
         if args.force_grading_profile and not args.use_grading_profile:
             parser.error("--force-grading-profile requires --use-grading-profile.")
@@ -863,7 +894,11 @@ def main():
     if not os.environ.get("GEMINI_API_KEY"):
         logger.error("GEMINI_API_KEY environment variable must be set.")
         sys.exit(1)
-    if task != "translate-artifacts" and not os.environ.get("MISTRAL_API_KEY"):
+    existing_text_tutorial = (
+        task == "generate-tutorial" and args.fix_existing_html
+        and args.input_file.suffix.lower() != ".pdf"
+    )
+    if task != "translate-artifacts" and not existing_text_tutorial and not os.environ.get("MISTRAL_API_KEY"):
         logger.error("MISTRAL_API_KEY environment variable must be set.")
         sys.exit(1)
 
@@ -871,7 +906,7 @@ def main():
     communicator = build_communicator(mode, args)
     ocr_engine = (
         None
-        if task == "translate-artifacts"
+        if task == "translate-artifacts" or existing_text_tutorial
         else MistralOCREngine(
             model_name=getattr(args, "ocr_model", None),
             enable_cache=not getattr(args, "disable_ocr_cache", False),
@@ -887,20 +922,23 @@ def main():
 
     def resolve_format_prompt(prompt_path: Path) -> Path:
         """Route built-in prompts to the requested output engine without any fallback path."""
-        prompt_path = Path(prompt_path)
+        prompt_path = canonical_prompt_path(prompt_path)
         parts = prompt_path.parts
-        if "generator" in parts:
-            stem = prompt_path.stem
-            if stem in {"question_generator", "paper_generator", "tutorial_request"}:
-                return GeneratorPromptResolver(Path("prompts/generator")).resolve(
-                    stem,
-                    output_format=args.output_format,
-                    pdf_engine=args.pdf_engine,
-                )
-        if "extractor" in parts:
+        command = {
+            "question_generator": "generate-questions",
+            "paper_generator": "generate-paper",
+            "tutorial_request": "generate-tutorial",
+        }.get(prompt_path.stem)
+        if command and command in parts:
+            return GeneratorPromptResolver(Path("prompts/commands") / command).resolve(
+                prompt_path.stem,
+                output_format=args.output_format,
+                pdf_engine=args.pdf_engine,
+            )
+        if "extract" in parts and "commands" in parts:
             if args.output_format == "xml":
                 return prompt_path
-            extractor_prompt = Path("prompts/extractor") / args.pdf_engine / "extractor.md"
+            extractor_prompt = Path("prompts/commands/extract") / args.pdf_engine / "extractor.md"
             if not extractor_prompt.exists():
                 raise FileNotFoundError(f"Extractor prompt not found for PDF engine '{args.pdf_engine}'.")
             return extractor_prompt
@@ -912,17 +950,17 @@ def main():
             args.prompt = resolve_default_extractor_prompt(args.standards, args.output_format, args.pdf_engine)
         elif task == "generate-questions":
             if args.output_format == "pdf":
-                args.prompt = Path(f"prompts/generator/{args.pdf_engine}/question_generator.md")
+                args.prompt = Path(f"prompts/commands/generate-questions/{args.pdf_engine}/question_generator.md")
             else:
-                args.prompt = Path("prompts/generator/xml/question_generator.md")
+                args.prompt = Path("prompts/commands/generate-questions/xml/question_generator.md")
         elif task == "generate-tutorial":
             args.output_format = "pdf"
-            args.prompt = Path(f"prompts/generator/{args.pdf_engine}/tutorial_request.md")
+            args.prompt = Path(f"prompts/commands/generate-tutorial/{args.pdf_engine}/tutorial_request.md")
         elif task == "generate-paper":
             if args.output_format == "pdf":
-                args.prompt = Path(f"prompts/generator/{args.pdf_engine}/paper_generator.md")
+                args.prompt = Path(f"prompts/commands/generate-paper/{args.pdf_engine}/paper_generator.md")
             else:
-                args.prompt = Path("prompts/generator/xml/paper_generator.md")
+                args.prompt = Path("prompts/commands/generate-paper/xml/paper_generator.md")
     else:
         args.prompt = resolve_format_prompt(args.prompt)
 
@@ -1127,13 +1165,21 @@ def main():
                 pdf_engine=args.pdf_engine,
                 generate_pdf=args.generate_pdf,
                 review_tutorial=args.review_tutorial,
+                fix_tutorial=args.fix_tutorial or bool(args.fix_existing_html),
                 page_range=args.page_range,
                 tutorial_title=getattr(args, "title", None),
                 watermark_text=getattr(args, "watermark_text", ""),
                 header_text=getattr(args, "header_text", ""),
                 footer_text=getattr(args, "footer_text", ""),
             )
-            if args.input_file:
+            if args.fix_existing_html:
+                if args.resume_tutorial_review:
+                    tutorial_generator.fix_existing_html(
+                        args.input_file, args.fix_existing_html, resume_review=args.resume_tutorial_review,
+                    )
+                else:
+                    tutorial_generator.fix_existing_html(args.input_file, args.fix_existing_html)
+            elif args.input_file:
                 tutorial_generator.process_file(args.input_file, args.output_dir)
             elif args.input_dir:
                 tutorial_generator.process_directory(args.input_dir, args.output_dir)

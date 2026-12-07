@@ -7,6 +7,7 @@ import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from academic_content_pipeline.moodle_combiner import (
@@ -251,6 +252,42 @@ class MoodleCombinerTests(unittest.TestCase):
                     with self.assertRaises(SystemExit) as exc:
                         pipeline_main()
                     self.assertEqual(exc.exception.code, 2)
+
+    def test_extract_grading_options_reach_extractor_in_both_cli_forms(self):
+        for syntax in (["agent", "extract"], ["extract", "--mode", "agent"]):
+            for custom_options in (False, True):
+                with self.subTest(syntax=syntax, custom_options=custom_options), \
+                     tempfile.TemporaryDirectory() as directory:
+                    self._check_extract_grading_options(syntax, custom_options, Path(directory))
+
+    def _check_extract_grading_options(self, syntax, custom_options, root):
+        arguments = [
+            "pipeline", *syntax, "--input-file", str(root / "paper.pdf"),
+            "--output-dir", str(root / "out"), "--output-format", "pdf",
+        ]
+        if custom_options:
+            arguments += [
+                "--grading-profile", str(root / "profile.yaml"),
+                "--use-grading-profile", "--force-grading-profile",
+                "--grading-profile-model", "test-model", "--default-scheme", "+4/-1",
+            ]
+        with patch("sys.argv", arguments), \
+             patch.dict("os.environ", {"GEMINI_API_KEY": "test", "MISTRAL_API_KEY": "test"}), \
+             patch("academic_content_pipeline.unified_pipeline.setup_logger"), \
+             patch("academic_content_pipeline.unified_pipeline.build_communicator",
+                   return_value=SimpleNamespace(client=object())), \
+             patch("academic_content_pipeline.unified_pipeline.MistralOCREngine"), \
+             patch("academic_content_pipeline.unified_pipeline.SingleShotBackend"), \
+             patch("academic_content_pipeline.unified_pipeline.QuestionPaperExtractor") as extractor:
+            pipeline_main()
+        options = extractor.call_args.kwargs
+        self.assertEqual(options["grading_profile"], root / "profile.yaml" if custom_options else None)
+        self.assertEqual(options["use_grading_profile"], custom_options)
+        self.assertEqual(options["force_grading_profile"], custom_options)
+        if custom_options:
+            self.assertEqual(options["grading_profile_model"], "test-model")
+            self.assertEqual(options["default_scheme"], "+4/-1")
+        extractor.return_value.process_file.assert_called_once_with(root / "paper.pdf", root / "out")
 
     def test_mirrored_runners_rebuild_combined_xml_only_when_requested(self):
         with tempfile.TemporaryDirectory() as temporary_directory:

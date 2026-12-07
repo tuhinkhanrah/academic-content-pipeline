@@ -1,5 +1,5 @@
 # Type allocations are provisional review estimates, not measured historical frequencies.
-# Structure based on prompts/instructions/jee_main/jee_main.md.
+# Structure based on prompts/exams/instructions/jee_main/jee_main.md.
 schema_version: '1.0'
 exam_name: JEE Main
 paper_title: Paper 1 - B.E./B.Tech.
@@ -243,15 +243,15 @@ subjects:
   - name: Mathematics
     total_questions: 25
     default_grade: 4
-    syllabus_file: prompts/generator/syllabus/jee_main/mathematics.md
+    syllabus_file: prompts/exams/syllabus/jee_main/mathematics.md
   - name: Physics
     total_questions: 25
     default_grade: 4
-    syllabus_file: prompts/generator/syllabus/jee_main/physics.md
+    syllabus_file: prompts/exams/syllabus/jee_main/physics.md
   - name: Chemistry
     total_questions: 25
     default_grade: 4
-    syllabus_file: prompts/generator/syllabus/jee_main/chemistry.md
+    syllabus_file: prompts/exams/syllabus/jee_main/chemistry.md
 question_types:
   mode: exact
   types:

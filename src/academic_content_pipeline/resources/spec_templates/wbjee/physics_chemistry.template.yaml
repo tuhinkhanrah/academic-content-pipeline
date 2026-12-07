@@ -1,5 +1,5 @@
 # Type allocations are provisional review estimates, not measured historical frequencies.
-# Structure based on prompts/instructions/wbjee/physics_chemistry.md.
+# Structure based on prompts/exams/instructions/wbjee/physics_chemistry.md.
 schema_version: '1.0'
 exam_name: WBJEE
 paper_title: Physics and Chemistry
@@ -266,10 +266,10 @@ sections:
 subjects:
   - name: Physics
     total_questions: 40
-    syllabus_file: prompts/generator/syllabus/wbjee/physics.md
+    syllabus_file: prompts/exams/syllabus/wbjee/physics.md
   - name: Chemistry
     total_questions: 40
-    syllabus_file: prompts/generator/syllabus/wbjee/chemistry.md
+    syllabus_file: prompts/exams/syllabus/wbjee/chemistry.md
 question_types:
   mode: exact
   types:

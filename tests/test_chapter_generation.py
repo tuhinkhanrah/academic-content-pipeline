@@ -9,7 +9,7 @@ from academic_content_pipeline.chapter_generation import (
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
-SYLLABUS_ROOT = REPOSITORY_ROOT / "prompts" / "generator" / "syllabus"
+SYLLABUS_ROOT = REPOSITORY_ROOT / "prompts" / "exams" / "syllabus"
 
 
 class ChapterGenerationTests(unittest.TestCase):

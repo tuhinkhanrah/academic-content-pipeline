@@ -19,6 +19,7 @@ from academic_content_pipeline.paper_batch import (
     PaperBatchRunner,
     _combine_subject_xml,
     _portable_path_reference,
+    _resolve_input_path,
 )
 
 
@@ -415,6 +416,130 @@ class PaperBatchTests(unittest.TestCase):
         )
         (root / "syllabus.md").write_text("Test syllabus", encoding="utf-8")
         return spec_path
+
+    def test_resume_rejects_changed_prompt_but_keeps_legacy_checkpoint_compatible(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            spec = self.make_inputs(root)
+            prompt_root = root / "prompts"
+            prompt = prompt_root / "commands/generate-paper/paper_request.md"
+            prompt.parent.mkdir(parents=True)
+            prompt.write_text("original", encoding="utf-8")
+            output = root / "out"
+            with patch("academic_content_pipeline.paper_batch.PROMPT_ROOT", prompt_root):
+                paths = PaperBatchRunner(FakePaperGenerator(["first"])).run(spec, output)
+                prompt.write_text("changed", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "settings differ"):
+                    PaperBatchRunner(FakePaperGenerator([])).run(spec, output, resume=True)
+
+                manifest_path = output / "sample_exam_english_batch_generation.json"
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                manifest["configuration"].pop("prompt_sha256")
+                manifest["configuration_sha256"] = hashlib.sha256(
+                    json.dumps(manifest["configuration"], sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+                ).hexdigest()
+                manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+                with self.assertLogs("academic_content_pipeline", level="WARNING") as logs:
+                    self.assertEqual(
+                        PaperBatchRunner(FakePaperGenerator([])).run(spec, output, resume=True), paths
+                    )
+                self.assertIn("without prompt fingerprints", "\n".join(logs.output))
+                self.assertNotIn(
+                    "prompt_sha256", json.loads(manifest_path.read_text(encoding="utf-8"))["configuration"]
+                )
+
+    def test_batch_resume_compares_legacy_syllabus_paths_by_content(self):
+        legacy = {
+            "source_fingerprints": {
+                "prompts/generator/syllabus/neet_ug/biology.md": "same-digest"
+            }
+        }
+        current = {
+            "source_fingerprints": {
+                "prompts/exams/syllabus/neet_ug/biology.md": "same-digest"
+            }
+        }
+        normalize = PaperBatchRunner._checkpoint_configuration_for_resume
+        self.assertEqual(normalize(legacy), normalize(current))
+        current["source_fingerprints"]["prompts/exams/syllabus/neet_ug/biology.md"] = "changed"
+        self.assertNotEqual(normalize(legacy), normalize(current))
+
+    def test_batch_resolves_legacy_prompt_in_an_old_absolute_checkout_path(self):
+        old_path = "/old/checkout/academic-content-pipeline/prompts/generator/syllabus/neet_ug/biology.md"
+        resolved = _resolve_input_path(old_path, REPOSITORY_ROOT)
+        self.assertEqual(resolved, REPOSITORY_ROOT / "prompts/exams/syllabus/neet_ug/biology.md")
+        self.assertTrue(resolved.is_file())
+
+    def test_batch_resume_verifies_legacy_spec_path_rewrite(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            spec = root / "paper.yaml"
+            original = "subjects:\n  - syllabus_file: prompts/generator/syllabus/neet_ug/biology.md\n"
+            updated = original.replace("prompts/generator/syllabus", "prompts/exams/syllabus")
+            spec.write_text(updated, encoding="utf-8")
+            saved = {"source_fingerprints": {"paper.yaml": hashlib.sha256(original.encode()).hexdigest()}}
+            current = {"source_fingerprints": {"paper.yaml": hashlib.sha256(updated.encode()).hexdigest()}}
+            with patch("academic_content_pipeline.paper_batch.REPOSITORY_ROOT", root):
+                PaperBatchRunner._normalize_legacy_spec_fingerprints(saved, current)
+                self.assertEqual(saved, current)
+                spec.write_text(updated + "exam_name: changed\n", encoding="utf-8")
+                saved["source_fingerprints"]["paper.yaml"] = hashlib.sha256(original.encode()).hexdigest()
+                current["source_fingerprints"]["paper.yaml"] = hashlib.sha256(spec.read_bytes()).hexdigest()
+                PaperBatchRunner._normalize_legacy_spec_fingerprints(saved, current)
+                self.assertNotEqual(saved, current)
+
+    def test_interrupted_legacy_batch_resumes_only_with_unchanged_sources(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            batch = self.make_inputs(root)
+            syllabus = root / "prompts/exams/syllabus/neet_ug/biology.md"
+            syllabus.parent.mkdir(parents=True)
+            syllabus.write_text("# Biology\n", encoding="utf-8")
+            paper = root / "paper.yaml"
+            old_path = "prompts/generator/syllabus/neet_ug/biology.md"
+            new_path = "prompts/exams/syllabus/neet_ug/biology.md"
+            original = paper.read_text(encoding="utf-8").replace("syllabus.md", old_path)
+            paper.write_text(original, encoding="utf-8")
+
+            def resolve_fixture(value, relative_to):
+                if str(value) in {old_path, new_path}:
+                    return syllabus
+                return _resolve_input_path(value, relative_to)
+
+            output = root / "out"
+            with patch("academic_content_pipeline.paper_batch.REPOSITORY_ROOT", root), patch(
+                "academic_content_pipeline.paper_batch._resolve_input_path", side_effect=resolve_fixture
+            ):
+                with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                    PaperBatchRunner(FakePaperGenerator(
+                        ["saved"], fail_after_saving_response=True
+                    )).run(batch, output)
+                manifest_path = output / "sample_exam_english_batch_generation.json"
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                fingerprints = manifest["configuration"]["source_fingerprints"]
+                fingerprints[old_path] = fingerprints.pop(new_path)
+                manifest["configuration"].pop("prompt_sha256")
+                manifest["configuration_sha256"] = hashlib.sha256(json.dumps(
+                    manifest["configuration"], sort_keys=True, ensure_ascii=False, default=str
+                ).encode("utf-8")).hexdigest()
+                manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+                migrated = original.replace(old_path, new_path)
+                paper.write_text(migrated, encoding="utf-8")
+                resumed = FakePaperGenerator([])
+                syllabus.write_text("# Changed biology\n", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "settings differ"):
+                    PaperBatchRunner(resumed).run(batch, output, resume=True)
+                syllabus.write_text("# Biology\n", encoding="utf-8")
+                paper.write_text(migrated + "\nchanged: true\n", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "settings differ"):
+                    PaperBatchRunner(resumed).run(batch, output, resume=True)
+                self.assertEqual(resumed.calls, [])
+                paper.write_text(migrated, encoding="utf-8")
+                with self.assertLogs("academic_content_pipeline", level="WARNING") as logs:
+                    paths = PaperBatchRunner(resumed).run(batch, output, resume=True)
+                self.assertEqual(len(paths), 1)
+                self.assertTrue(all(call["raw_response_override"] == "saved" for call in resumed.calls))
+                self.assertIn("without prompt fingerprints", "\n".join(logs.output))
 
     def test_omitted_num_tests_uses_batch_spec_test_count(self):
         with tempfile.TemporaryDirectory() as temporary_directory:

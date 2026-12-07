@@ -8,6 +8,7 @@ from typing import Any
 import yaml
 
 from .resource_paths import resource_path
+from .prompt_sections import prompt_fragment
 
 
 @lru_cache(maxsize=1)
@@ -87,42 +88,48 @@ def moodle_grading_rule(scoring: dict[str, Any], types: set[str] | None = None) 
 def moodle_grading_instructions(scoring: dict[str, Any], types: set[str] | None = None) -> list[str]:
     mode, correct, incorrect = moodle_grading_rule(scoring, types)
     lines = [
-        "Required Moodle XML child elements for every <question> (override any generic XML template defaults): "
-        f"<defaultgrade>{correct:.7f}</defaultgrade>, <penalty>0.0000000</penalty>.",
-        "Include both elements directly inside each <question> node; do not use a generic defaultgrade value such as 1.0000000 when it differs from the value above.",
-        "Moodle penalty is a retry penalty, not a wrong-answer deduction. Use deferred feedback and keep the quiz slot mark equal to defaultgrade.",
+        prompt_fragment(
+            "shared/grading/runtime_fragments.md",
+            "required-elements",
+            correct=f'{correct:.7f}',
+        ),
+        prompt_fragment("shared/grading/runtime_fragments.md", "required-elements-placement"),
+        prompt_fragment("shared/grading/runtime_fragments.md", "moodle-penalty"),
     ]
     if mode == "single-choice":
         lines.append(
-            "For single-answer multichoice, set the correct answer fraction to 100 "
-            f"and every wrong answer fraction to {100 * incorrect / correct:.5f}."
+            prompt_fragment(
+                "shared/grading/runtime_fragments.md",
+                "single-choice",
+                wrong_fraction=f'{100 * incorrect / correct:.5f}',
+            )
         )
     elif mode == "proportional-multiple-choice":
         lines.append(
-            "For proportional partial credit, use single=false, divide 100 equally "
-            "among correct options, and set each incorrect option fraction to -100. "
-            "Any incorrect selection then scores zero; rounding of thirds may cause "
-            "tiny precision differences."
+            prompt_fragment("shared/grading/runtime_fragments.md", "proportional-multiple-choice")
         )
     elif mode == "conditional-multiple-choice":
         lines.append(
-            "The pipeline finalizes type=bsconditional with single=false; never use "
-            "native additive fractions as a substitute for conditional scoring. "
-            f"Full credit is {correct:g}; a proper correct-only subset earns "
-            f"{scoring['partial-per-correct']:g} per selected correct option; any "
-            f"incorrect selection earns {incorrect:g}; unanswered earns zero."
+            prompt_fragment(
+                "shared/grading/runtime_fragments.md",
+                "conditional-multiple-choice",
+                correct=f'{correct:g}',
+                partial_per_correct=f"{scoring['partial-per-correct']:g}",
+                incorrect=f'{incorrect:g}',
+            )
         )
     elif mode == "exact-multiple-choice":
         lines.append(
-            "The pipeline finalizes type=bsconditional with exactonly=1; "
-            f"the exact correct set earns {correct:g}, any other nonempty selection "
-            f"earns {incorrect:g}, and unanswered earns zero."
+            prompt_fragment(
+                "shared/grading/runtime_fragments.md",
+                "exact-multiple-choice",
+                correct=f'{correct:g}',
+                incorrect=f'{incorrect:g}',
+            )
         )
     elif mode == "numerical" and incorrect < 0:
         lines.append(
-            "The pipeline finalizes type=bsnegativenum with a negative wildcard "
-            "answer for unmatched responses. Emit the accepted numerical values "
-            "and explicit non-negative tolerances; unanswered earns zero."
+            prompt_fragment("shared/grading/runtime_fragments.md", "negative-numerical")
         )
     return lines
 

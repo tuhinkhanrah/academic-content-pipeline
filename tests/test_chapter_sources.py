@@ -419,6 +419,9 @@ class ChapterSourceTests(unittest.TestCase):
                         self.assertEqual(combined.count("# Tutorial teaching contract"), 1)
                         self.assertEqual(combined.count("at least six substantive worked examples and fifteen"), 1)
                         self.assertEqual(combined.count("STRICT NEGATIVE RULE"), 1)
+                        self.assertIn(r"\(5\,\mathrm{kg}\)", system)
+                        self.assertIn(r"\(\mathrm{CO_2}\)", system)
+                        self.assertIn("translated unit names", system)
                         self.assertEqual(combined.count("[ORIGINALITY AND SOURCE USE]"), 1)
                         self.assertNotIn("# Originality and Source Use", prompt)
                         self.assertNotIn("LANGUAGE & FORMAT LAWS", prompt)
@@ -487,7 +490,7 @@ class ChapterSourceTests(unittest.TestCase):
     def test_tutorial_math_rejects_translated_text_inside_math_but_not_prose_or_code(self):
         validate_tutorial_math_html(
             r"<p>বন্ধন \(x = 2\)</p><script>var label = '\(বাংলা\)';</script>"
-            r"<code>\(বাংলা\)</code>"
+            r"<code>\(বাংলা\)</code><p>\(5\,\mathrm{kg}\), \(\mathrm{CO_2}\)</p>"
         )
         for expression in (r"\(\text{বন্ধন} = x\)", r"\[x = \mathrm{हिंदी}\]",
                            r"\(\text{பிணைப்பு} = x\)",
@@ -553,10 +556,341 @@ class ChapterSourceTests(unittest.TestCase):
             self.assertEqual(1, len(list((root / "second-output").rglob("*_response.txt"))))
             self.assertEqual(1, len(list((root / "second-output").rglob("*_draft.html"))))
 
+            responses.extend([tutorial_html(), '{"findings":[{"location":"q1","issue":"bad","severity":"unknown"}]}'])
+            with self.assertRaisesRegex(ValueError, "Invalid tutorial review findings"):
+                generator.process_file(source, root / "bad-severity")
+
             responses.extend([tutorial_html(), 'not json'])
             with self.assertRaisesRegex(ValueError, "Invalid tutorial review JSON"):
                 generator.process_file(source, root / "third-output")
             self.assertEqual(1, len(list((root / "third-output").rglob("*_response.txt"))))
+
+            restarted_review = (
+                '{"findings":[{"location":"q1","issue":"{\n'
+                '  "findings": [{"location": "q1", "issue": "Recovered after restart"}]\n}'
+            )
+            responses.extend([tutorial_html(), restarted_review])
+            generator.renderer = SimpleNamespace(render_html=render)
+            generator.process_file(source, root / "restarted-review")
+            recovered_report = next((root / "restarted-review").rglob("*_tutorial_review_*.json"))
+            self.assertEqual(
+                [{"location": "q1", "issue": "Recovered after restart"}],
+                json.loads(recovered_report.read_text(encoding="utf-8"))["findings"],
+            )
+
+    def test_tutorial_fix_reviews_correction_before_rendering(self):
+        from academic_content_pipeline.content_processors import TutorialGenerator
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "unit.yaml"
+            source.write_text(SYLLABUS, encoding="utf-8")
+            original = tutorial_html()
+            old_q0 = (
+                'data-tutorial-id="q0" data-tutorial-language="english" data-syllabus-items="1">'
+                '<p>Question</p><p data-tutorial-part="answer">A</p>'
+                '<p data-tutorial-part="solution">Reasoning</p>'
+            )
+            new_q0 = old_q0.replace("Reasoning", "Corrected reasoning", 1)
+            corrected = original.replace(old_q0, new_q0, 1)
+            patch_response = json.dumps({"edits": [{"old": old_q0, "new": new_q0}]})
+            finding = '{"findings":[{"location":"q0","issue":"Incorrect calculation"}]}'
+            responses = [original, finding, patch_response, '{"findings":[]}']
+            requests = []
+
+            def generate(**kwargs):
+                requests.append(kwargs)
+                return responses.pop(0)
+
+            generator = TutorialGenerator(
+                communicator=SimpleNamespace(generate=generate),
+                languages=["english"], standards="wbjee", fix_tutorial=True,
+            )
+            def render(result, directory, stem, *args, **kwargs):
+                path = directory / (stem + ".html")
+                path.write_text(result, encoding="utf-8")
+                return path
+            generator.renderer = SimpleNamespace(render_html=render)
+            output = generator.process_file(source, root / "output")
+            self.assertEqual(output.read_text(), corrected)
+            self.assertEqual(len(requests), 4)
+            self.assertTrue(all(request["use_code_execution"] for request in requests))
+            self.assertTrue(requests[1]["reset_session"])
+            self.assertFalse(requests[2]["reset_session"])
+            self.assertFalse(requests[3]["reset_session"])
+            self.assertEqual(requests[1]["system_instruction"], requests[2]["system_instruction"])
+            self.assertEqual(requests[2]["system_instruction"], requests[3]["system_instruction"])
+            self.assertIn("Incorrect calculation", requests[2]["contents"].text)
+            self.assertNotIn("tutorial_draft", requests[2]["contents"].text)
+            self.assertIn("previous_findings", requests[3]["contents"].text)
+            self.assertIn("applied_edits", requests[3]["contents"].text)
+            self.assertIn("## Fix the following issues\n\n1. **Location:** q0\n   **Issue:** Incorrect calculation",
+                          requests[2]["contents"].text)
+            self.assertIn("beyond screen or A4 print margins", requests[1]["system_instruction"])
+            self.assertIn("content stays within the available screen width and the A4 printable area",
+                          requests[2]["system_instruction"])
+            self.assertIn("Do not hide, clip or omit content", requests[2]["system_instruction"])
+            self.assertIn('"edits"', requests[2]["system_instruction"])
+            self.assertEqual(2, len(list((root / "output").rglob("*_tutorial_review_*.json"))))
+            self.assertEqual(1, len(list((root / "output").rglob("*_tutorial_fix_*_response.html"))))
+            self.assertEqual(1, len(list((root / "output").rglob("*_tutorial_fix_*_edits.txt"))))
+
+            advisory_only = '{"findings":[{"severity":"advisory","location":"style","issue":"Optional wrapper"}]}'
+            responses.extend([original, advisory_only])
+            generator.process_file(source, root / "advisory-clean")
+            self.assertEqual(len(requests), 6)
+            self.assertEqual(0, len(list((root / "advisory-clean").rglob("*_tutorial_fix_*_response.html"))))
+
+            responses.extend([original, finding, patch_response, advisory_only])
+            advisory_after_fix = generator.process_file(source, root / "advisory-after-fix")
+            self.assertEqual(advisory_after_fix.read_text(), corrected)
+            self.assertEqual(len(requests), 10)
+
+            responses.extend([original, finding, patch_response, finding])
+            generator.renderer = SimpleNamespace(render_html=lambda *args: self.fail("unresolved findings must not render"))
+            with self.assertRaisesRegex(ValueError, "still has findings"):
+                generator.process_file(source, root / "unresolved")
+            self.assertEqual(2, len(list((root / "unresolved").rglob("*_tutorial_review_*.json"))))
+
+            responses.extend([original, finding, json.dumps({"edits": [{"old": "missing target", "new": "x"}]})])
+            with self.assertRaisesRegex(ValueError, "target not found"):
+                generator.process_file(source, root / "missing-target")
+            self.assertEqual(1, len(list((root / "missing-target").rglob("*_tutorial_fix_*_edits.txt"))))
+
+            responses.extend([original, finding, json.dumps({"edits": [{"old": "Reasoning", "new": "Ambiguous"}]})])
+            with self.assertRaisesRegex(ValueError, "must be unique"):
+                generator.process_file(source, root / "ambiguous-target")
+
+            responses.extend([original, finding, "<p>incomplete</p>"])
+            with self.assertRaisesRegex(ValueError, "Invalid tutorial correction edits JSON"):
+                generator.process_file(source, root / "invalid")
+            self.assertEqual(1, len(list((root / "invalid").rglob("*_tutorial_fix_*_edits.txt"))))
+
+            responses.extend([
+                original,
+                finding,
+                json.dumps({"edits": [{"old": 'data-tutorial-id="q0"', "new": 'data-tutorial-id="new"'}]}),
+            ])
+            with self.assertRaisesRegex(ValueError, "changed block IDs"):
+                generator.process_file(source, root / "changed-blocks")
+
+    def test_fix_existing_tutorial_reviews_corrects_and_preserves_original(self):
+        from academic_content_pipeline.content_processors import TutorialGenerator
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "unit.yaml"
+            source.write_text(SYLLABUS, encoding="utf-8")
+            html = root / "unit.html"
+            original = tutorial_html()
+            old_q0 = (
+                'data-tutorial-id="q0" data-tutorial-language="english" data-syllabus-items="1">'
+                '<p>Question</p><p data-tutorial-part="answer">A</p>'
+                '<p data-tutorial-part="solution">Reasoning</p>'
+            )
+            new_q0 = old_q0.replace("Reasoning", "Corrected reasoning", 1)
+            corrected = original.replace(old_q0, new_q0, 1)
+            patch_response = json.dumps({"edits": [{"old": old_q0, "new": new_q0}]})
+            html.write_text(original, encoding="utf-8")
+            pdf = html.with_suffix(".pdf")
+            pdf.write_bytes(b"existing pdf")
+            requests = []
+            responses = [json.dumps({"findings": [{"location": "q0", "issue": "wrong answer"}]}),
+                         patch_response, '{"findings":[]}']
+            def generate(**kwargs):
+                requests.append(kwargs)
+                return responses.pop(0)
+            generator = TutorialGenerator(
+                communicator=SimpleNamespace(generate=generate),
+                languages=["english"], standards="wbjee", fix_tutorial=True,
+            )
+            self.assertEqual(generator.fix_existing_html(source, html), html)
+            self.assertEqual(html.read_text(), corrected)
+            self.assertEqual(pdf.read_bytes(), b"existing pdf")
+            self.assertEqual(len(requests), 3)
+            self.assertTrue(all(request["use_code_execution"] for request in requests))
+            self.assertEqual([request["reset_session"] for request in requests], [True, False, False])
+            self.assertEqual(requests[0]["system_instruction"], requests[1]["system_instruction"])
+            self.assertEqual(requests[1]["system_instruction"], requests[2]["system_instruction"])
+            self.assertIn("wrong answer", requests[1]["contents"].text)
+            self.assertIn("SI units", requests[1]["system_instruction"])
+            self.assertIn("beyond screen or A4 print margins", requests[0]["system_instruction"])
+            self.assertIn("content stays within the available screen width and the A4 printable area",
+                          requests[1]["system_instruction"])
+            drafts = list((root / ".tmp" / "reviews").glob("*_draft.html"))
+            self.assertIn(original, [path.read_text() for path in drafts])
+
+            responses.append('{"findings":[]}')
+            generator.fix_existing_html(source, html)
+            self.assertEqual(html.read_text(), corrected)
+            self.assertEqual(len(requests), 4)
+            self.assertTrue(requests[3]["reset_session"])
+
+    def test_fix_existing_tutorial_handles_invalid_or_concurrently_changed_html(self):
+        from academic_content_pipeline.content_processors import TutorialGenerator
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "unit.yaml"
+            source.write_text(SYLLABUS, encoding="utf-8")
+            html = root / "unit.html"
+            invalid = "<html>old incomplete tutorial</html>"
+            corrected = tutorial_html()
+            html.write_text(invalid, encoding="utf-8")
+            requests = []
+            responses = ['{"findings":[]}', json.dumps({"edits": [{"old": invalid, "new": corrected}]}), '{"findings":[]}']
+            def generate(**kwargs):
+                requests.append(kwargs)
+                return responses.pop(0)
+            generator = TutorialGenerator(
+                communicator=SimpleNamespace(generate=generate), fix_tutorial=True,
+            )
+            generator.fix_existing_html(source, html)
+            self.assertIn("Structural validation", requests[1]["contents"].text)
+            self.assertEqual(html.read_text(), corrected)
+
+            responses.extend(['{"findings":[{"location":"q1","issue":"wrong"}]}',
+                              json.dumps({"edits": [{"old": "</html>", "new": ""}]})])
+            with self.assertRaisesRegex(ValueError, "complete HTML5"):
+                generator.fix_existing_html(source, html)
+            self.assertEqual(html.read_text(), corrected)
+
+            old_q0 = (
+                'data-tutorial-id="q0" data-tutorial-language="english" data-syllabus-items="1">'
+                '<p>Question</p><p data-tutorial-part="answer">A</p>'
+                '<p data-tutorial-part="solution">Reasoning</p>'
+            )
+            new_q0 = old_q0.replace("Reasoning", "New reasoning", 1)
+            responses.extend(['{"findings":[{"location":"q1","issue":"still wrong"}]}',
+                              json.dumps({"edits": [{"old": old_q0, "new": new_q0}]}),
+                              '{"findings":[{"location":"q1","issue":"still wrong"}]}'])
+            with self.assertRaisesRegex(ValueError, "still has findings"):
+                generator.fix_existing_html(source, html)
+            self.assertEqual(html.read_text(), corrected)
+
+            def concurrent_change(**kwargs):
+                html.write_text("changed by another process", encoding="utf-8")
+                return '{"findings":[]}'
+            generator.communicator = SimpleNamespace(generate=concurrent_change)
+            with self.assertRaisesRegex(ValueError, "changed during review"):
+                generator.fix_existing_html(source, html)
+            self.assertEqual(html.read_text(), "changed by another process")
+
+    def test_tutorial_correction_multiple_rounds_and_limit(self):
+        from academic_content_pipeline.content_processors import TutorialGenerator
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            original = tutorial_html()
+            q0_base = (
+                'data-tutorial-id="q0" data-tutorial-language="english" data-syllabus-items="1">'
+                '<p>Question</p><p data-tutorial-part="answer">A</p>'
+                '<p data-tutorial-part="solution">Reasoning</p>'
+            )
+            q0_rounds = [q0_base.replace("Reasoning", f"Reasoning round {i}", 1) for i in range(1, 4)]
+            corrected = [original.replace(q0_base, q0_rounds[i], 1) for i in range(3)]
+            patches = [
+                json.dumps({"edits": [{"old": q0_base if i == 0 else q0_rounds[i - 1], "new": q0_rounds[i]}]})
+                for i in range(3)
+            ]
+            findings = [
+                json.dumps({"findings": [{"location": f"q{i}", "issue": f"issue {i}"}]})
+                for i in range(4)
+            ]
+            requests = []
+            responses = [findings[0], patches[0], findings[1], patches[1], '{"findings":[]}']
+
+            def generate(**kwargs):
+                requests.append(kwargs)
+                return responses.pop(0)
+
+            generator = TutorialGenerator(communicator=SimpleNamespace(generate=generate), fix_tutorial=True)
+            result = generator._review_and_fix(original, "source", [], None, root, "tutorial")
+            self.assertEqual(result, corrected[1])
+            self.assertEqual([request["reset_session"] for request in requests], [True, False, False, False, False])
+            self.assertIn("Reasoning round 1", requests[2]["contents"].text)
+            self.assertIn("**Location:** q1", requests[3]["contents"].text)
+            self.assertNotIn("tutorial_draft", requests[3]["contents"].text)
+            responses.extend([findings[0], patches[0], findings[1], patches[1], findings[2],
+                              patches[2], findings[3]])
+            with self.assertRaisesRegex(ValueError, "correction limit reached"):
+                generator._review_and_fix(original, "source", [], None, root, "limited")
+            self.assertEqual(len(responses), 0)
+
+            responses.extend([findings[0], patches[0], findings[0]])
+            with self.assertRaisesRegex(ValueError, "findings unchanged"):
+                generator._review_and_fix(original, "source", [], None, root, "unchanged")
+            self.assertEqual(len(responses), 0)
+
+    def test_existing_tutorial_resume_checks_identity_and_uses_saved_findings(self):
+        from academic_content_pipeline.content_processors import TutorialGenerator
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "unit.yaml"
+            source.write_text(SYLLABUS, encoding="utf-8")
+            html = root / "unit.html"
+            original = tutorial_html()
+            q0_base = (
+                'data-tutorial-id="q0" data-tutorial-language="english" data-syllabus-items="1">'
+                '<p>Question</p><p data-tutorial-part="answer">A</p>'
+                '<p data-tutorial-part="solution">Reasoning</p>'
+            )
+            q0_first = q0_base.replace("Reasoning", "First revision", 1)
+            q0_second = q0_base.replace("Reasoning", "Final revision", 1)
+            first = original.replace(q0_base, q0_first, 1)
+            second = original.replace(q0_base, q0_second, 1)
+            html.write_text(original, encoding="utf-8")
+            finding = '{"findings":[{"location":"q1","issue":"wrong answer"}]}'
+            responses = [finding, json.dumps({"edits": [{"old": q0_base, "new": q0_first}]}), finding]
+            requests = []
+
+            def generate(**kwargs):
+                requests.append(kwargs)
+                return responses.pop(0)
+
+            generator = TutorialGenerator(communicator=SimpleNamespace(generate=generate), fix_tutorial=True)
+            with self.assertRaisesRegex(ValueError, "findings unchanged"):
+                generator.fix_existing_html(source, html)
+            checkpoints = list((root / ".tmp" / "reviews").glob("*.resume.json"))
+            checkpoint = next(
+                path for path in checkpoints
+                if json.loads((path.parent / json.loads(path.read_text())["report"]).read_text())["draft_sha256"]
+                == hashlib.sha256(first.encode()).hexdigest()
+            )
+            self.assertEqual(html.read_text(), original)
+            source.write_text(SYLLABUS + "\n# changed\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                generator.fix_existing_html(source, html, resume_review=checkpoint)
+            source.write_text(SYLLABUS, encoding="utf-8")
+            html.write_text(original + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                generator.fix_existing_html(source, html, resume_review=checkpoint)
+            html.write_text(original, encoding="utf-8")
+            generator.languages = ["hindi"]
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                generator.fix_existing_html(source, html, resume_review=checkpoint)
+            generator.languages = ["english"]
+            report_name = json.loads(checkpoint.read_text())["report"]
+            report_path = checkpoint.parent / report_name
+            report_contents = report_path.read_text()
+            report_path.write_text(report_contents + "\n")
+            with self.assertRaisesRegex(ValueError, "review report has changed"):
+                generator.fix_existing_html(source, html, resume_review=checkpoint)
+            report_path.write_text(report_contents)
+            draft_path = checkpoint.parent / (report_path.stem + "_draft.html")
+            draft_path.write_text(first + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "invalid or has changed"):
+                generator.fix_existing_html(source, html, resume_review=checkpoint)
+            draft_path.write_text(first, encoding="utf-8")
+            responses.extend([json.dumps({"edits": [{"old": q0_first, "new": q0_second}]}), '{"findings":[]}'])
+            generator.fix_existing_html(source, html, resume_review=checkpoint)
+            self.assertEqual(html.read_text(), second)
+            self.assertEqual(len(requests), 5)
+            self.assertTrue(requests[3]["reset_session"])
+            self.assertFalse(requests[4]["reset_session"])
+            self.assertIn("First revision", requests[3]["contents"].text)
+            self.assertIn("wrong answer", requests[3]["contents"].text)
 
     def test_invalid_tutorial_math_is_saved_before_rendering_for_markdown(self):
         from academic_content_pipeline.content_processors import TutorialGenerator
@@ -632,7 +966,7 @@ class ChapterSourceTests(unittest.TestCase):
             self.assertIn("state the assumptions and range of validity", prompt)
             self.assertIn("only when answering it actually assesses that item", prompt)
             self.assertIn("STRICT NEGATIVE RULE", requests[0]["system_instruction"])
-            self.assertIn("NEVER put ANY translated word", requests[0]["system_instruction"])
+            self.assertIn("Never place natural-language words", requests[0]["system_instruction"])
             self.assertIn("- Generated Document: HTML\n- Final Artifacts: HTML", prompt)
             self.assertNotIn("numerical, assertion-reason, or matching", prompt)
 

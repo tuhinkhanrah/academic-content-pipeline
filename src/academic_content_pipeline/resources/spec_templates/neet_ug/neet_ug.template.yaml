@@ -222,15 +222,15 @@ subjects:
   - name: Physics
     total_questions: 45
     default_grade: 4
-    syllabus_file: prompts/generator/syllabus/neet_ug/physics.md
+    syllabus_file: prompts/exams/syllabus/neet_ug/physics.md
   - name: Chemistry
     total_questions: 45
     default_grade: 4
-    syllabus_file: prompts/generator/syllabus/neet_ug/chemistry.md
+    syllabus_file: prompts/exams/syllabus/neet_ug/chemistry.md
   - name: Biology
     total_questions: 90
     default_grade: 4
-    syllabus_file: prompts/generator/syllabus/neet_ug/biology.md
+    syllabus_file: prompts/exams/syllabus/neet_ug/biology.md
 question_types:
   mode: exact
   types:

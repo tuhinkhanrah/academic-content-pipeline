@@ -136,6 +136,19 @@ class InteractionLoggingTests(unittest.TestCase):
         self.assertNotIn("previous_interaction_id", requests[1])
         self.assertEqual(requests[1]["system_instruction"], "new rules")
 
+    def test_agent_code_execution_is_opt_in_and_reports_missing_execution(self):
+        requests = []
+        client = SimpleNamespace(interactions=SimpleNamespace(
+            create=lambda **kwargs: requests.append(kwargs) or SimpleNamespace(output_text="result")
+        ))
+        backend = AgentSessionBackend(client=client, attempt_limit=1)
+        with self.assertLogs("academic_content_pipeline", level="WARNING") as logs:
+            backend.generate("rules", "prompt", use_code_execution=True)
+        self.assertEqual(requests[0]["tools"], [{"type": "code_execution"}])
+        self.assertIn("No code execution call and result were both visible", "\n".join(logs.output))
+        backend.generate("rules", "next")
+        self.assertNotIn("tools", requests[1])
+
     def test_agent_reset_deletes_existing_environment_before_new_session(self):
         deleted = []
         requests = []
@@ -160,6 +173,27 @@ class InteractionLoggingTests(unittest.TestCase):
         self.assertEqual(backend.environment_id, "env-2")
         self.assertEqual(backend.last_interaction_id, "turn-2")
         self.assertNotIn("previous_interaction_id", requests[1])
+
+    def test_agent_reset_restarts_interval_counter_for_review_fix_session(self):
+        requests = []
+        client = SimpleNamespace(
+            interactions=SimpleNamespace(
+                create=lambda **kwargs: requests.append(kwargs) or SimpleNamespace(
+                    output_text="ok", environment_id="env", id=f"turn-{len(requests)}"
+                ),
+            ),
+            environments=SimpleNamespace(delete=lambda **kwargs: None),
+        )
+        backend = AgentSessionBackend(client=client, attempt_limit=1, context_reset_interval=7)
+        backend.generate("generation rules", "draft")
+        backend.generate("review-fix rules", "initial review", reset_session=True)
+        for index in range(6):
+            backend.generate("review-fix rules", f"follow-up {index}", reset_session=False)
+        self.assertNotIn("previous_interaction_id", requests[1])
+        self.assertEqual(
+            [req["previous_interaction_id"] for req in requests[2:]],
+            [f"turn-{i}" for i in range(2, 8)],
+        )
 
     def test_agent_does_not_retry_bad_request(self):
         class InteractionBadRequest(Exception):

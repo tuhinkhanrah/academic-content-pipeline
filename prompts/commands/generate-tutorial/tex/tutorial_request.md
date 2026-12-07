@@ -20,8 +20,8 @@ Borrowed from the project LaTeX PDF protocol and required for all TeX tutorial o
 - Declare Indic fonts with `\newfontfamily\<target_language>font[Script=<script>, BoldFont={Noto Serif <Language> Bold}, AutoFakeBold=true, AutoFakeSlant=true]{Noto Serif <Language>}`.
 - For Bengali, use `Script=Bengali`; for Hindi, use `Script=Devanagari`; for Tamil, `Script=Tamil`; for Telugu, `Script=Telugu`; for Gujarati, `Script=Gujarati`; for Kannada, `Script=Kannada`; for Malayalam, `Script=Malayalam`; for Punjabi, `Script=Gurmukhi`; for Odia, `Script=Oriya`.
 - Keep English labels, acronyms, filenames, and units outside the Indic font context unless explicitly needed. Use `\textenglish{...}` for English fragments inside a non-English block.
-- Never use `\text{...}` inside math mode for units or English words. Use `\mathrm{...}` or place the text outside the math environment.
-- **STRICT NEGATIVE RULE — NEVER place translated words, phrases, labels or sentences inside `\text{...}`, `\textnormal{...}`, `\textrm{...}`, `\mathrm{...}` used as text, `\mbox{...}`, `\operatorname{...}`, subscripts or superscripts.** This applies to every target language and script. Move all translated labels to ordinary TeX prose outside math mode.
+- **STRICT NEGATIVE RULE — Never place natural-language words, labels, captions, explanations or translated unit names inside math**, including in text commands or subscripts/superscripts. Move such prose outside math mode, in every language and script.
+- Mathematical variables, numbers, operators, standard scientific notation, chemical symbols and unit symbols are allowed inside math. Use `\mathrm{}` for unit and chemical symbols, such as `\(5\,\mathrm{kg}\)` and `\(\mathrm{CO_2}\)`, not for natural-language labels.
 - Never use raw Unicode bullet characters such as `•`; use `\begin{itemize}` and `\item`.
 - Keep all text inside page margins by using `\RaggedRight`, `\raggedbottom`, `\parindent=0pt`, and `\emergencystretch=2em`.
 - Never wrap lengths, filenames, labels, or system parameters inside `\textnormal{}` or Indic font wrappers. Keep them as raw LaTeX values.

@@ -6,6 +6,8 @@ from pathlib import Path
 
 from academic_content_pipeline.content_processors import (
     _validate_chapter_grading_support,
+    build_chapter_difficulty_contract,
+    build_chapter_difficulty_hint,
     build_global_difficulty_hint,
     build_paper_metadata,
     build_subject_difficulty_contract,
@@ -157,10 +159,10 @@ class ExamPaperTemplateTests(unittest.TestCase):
     def test_tagging_prompt_covers_canonical_question_types(self):
         catalog = _read_spec(QUESTION_TYPES_PATH)
         expected = {entry["name"] for entry in catalog["question-types"]}
-        prompt = (REPOSITORY_ROOT / "prompts/core/naming_and_tags_rules.md").read_text(encoding="utf-8")
+        prompt = (REPOSITORY_ROOT / "prompts/shared/core/naming_and_tags_rules.md").read_text(encoding="utf-8")
         documented = set(re.findall(r"^\| `typology:([a-z0-9-]+)` \|", prompt, re.MULTILINE))
         self.assertEqual(expected, documented)
-        templates = (REPOSITORY_ROOT / "prompts/core/moodle_xml_templates.md").read_text(encoding="utf-8")
+        templates = (REPOSITORY_ROOT / "prompts/shared/core/moodle_xml_templates.md").read_text(encoding="utf-8")
         referenced = set(re.findall(r"typology:([a-z0-9-]+)", templates))
         self.assertTrue(referenced)
         self.assertLessEqual(referenced, expected)
@@ -377,6 +379,33 @@ class ExamPaperTemplateTests(unittest.TestCase):
         self.assertIn("Fallback proportions (shares of questions", fallback)
         self.assertIn("Easy 20%, Medium 50%, Hard 30%", fallback)
 
+    def test_chapter_difficulty_contract_formats_percentages_and_integer_quotas(self):
+        exact_hint = build_chapter_difficulty_hint("easy:0.2,medium:0.5,hard:0.3", exact_total_required=True)
+        exact_contract = build_chapter_difficulty_contract(
+            14, "easy:0.2,medium:0.5,hard:0.3", exact_total_required=True
+        )
+        self.assertIn("Easy 20%, Medium 50%, Hard 30%", exact_hint)
+        self.assertIn("exact question quotas below take precedence", exact_hint)
+        self.assertIn(
+            "Chapter Questions (14 questions total): Easy = exactly 3 questions (20%); "
+            "Medium = exactly 7 questions (50%); Hard = exactly 4 questions (30%).",
+            exact_contract,
+        )
+        self.assertIn("Difficulty meaning:", exact_contract)
+        self.assertIn("counts are authoritative", exact_contract)
+
+        target_hint = build_chapter_difficulty_hint("easy:20,medium:50,hard:30", exact_total_required=False)
+        target_contract = build_chapter_difficulty_contract(
+            14, "easy:20,medium:50,hard:30", exact_total_required=False
+        )
+        self.assertIn("Easy 20%, Medium 50%, Hard 30%", target_hint)
+        self.assertIn(
+            "Chapter Questions (14 target questions): Easy = 3 questions (20%); "
+            "Medium = 7 questions (50%); Hard = 4 questions (30%).",
+            target_contract,
+        )
+        self.assertIn("supports fewer than 14 questions", target_contract)
+
     def test_template_generation_and_validator_round_trip(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             output_dir = Path(temporary_directory) / "templates"
@@ -483,7 +512,7 @@ class ExamPaperTemplateTests(unittest.TestCase):
                     syllabus_path = (
                         REPOSITORY_ROOT
                         / "prompts"
-                        / "generator"
+                        / "exams"
                         / "syllabus"
                         / exam
                         / syllabus_name
@@ -493,6 +522,7 @@ class ExamPaperTemplateTests(unittest.TestCase):
                         instruction_path = (
                             REPOSITORY_ROOT
                             / "prompts"
+                            / "exams"
                             / "instructions"
                             / exam
                             / instruction_name

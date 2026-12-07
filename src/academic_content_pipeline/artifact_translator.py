@@ -18,10 +18,11 @@ from .pipeline_utils import (
     load_prompt_template,
     write_prompt_snapshot,
 )
+from .prompt_sections import prompt_fragment
 
 logger = logging.getLogger("academic_content_pipeline")
 
-TRANSLATOR_PROMPT_DIR = Path("prompts") / "translator"
+TRANSLATOR_PROMPT_DIR = Path("prompts") / "commands" / "translate-artifacts"
 XML_QUESTIONS_PER_TRANSLATION = 5
 _SVG_PLACEHOLDER_PREFIX = "ACADEMIC_PIPELINE_SVG_PAYLOAD_"
 _FILE_PLACEHOLDER_PREFIX = "ACADEMIC_PIPELINE_FILE_PAYLOAD_"
@@ -339,8 +340,12 @@ def _translate_moodle_xml_in_chunks(
                             f"{chunk_index}/{chunk_count} after 3 attempts: {exc}"
                         ) from exc
                     retry_prompt = (
-                        f"{prompt}\n\nThe previous response failed XML validation: {exc}. "
-                        "Return the complete corrected translated XML."
+                        prompt_fragment(
+                            "commands/translate-artifacts/runtime_fragments.md",
+                            "xml-retry",
+                            prompt=f'{prompt}',
+                            exc=f'{exc}',
+                        )
                     )
         restored_root = ET.fromstring(restored_chunk)
 

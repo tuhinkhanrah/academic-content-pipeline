@@ -20,6 +20,16 @@ from academic_content_pipeline.content_processors import PaperGenerator
 from academic_content_pipeline.mistral_ocr import MistralOCREngine
 
 
+VALID_PAPER_XML = (
+    '<quiz><question type="multichoice"><name><text>Question 1</text></name>'
+    '<questiontext format="html"><text>Which answer is correct?</text></questiontext>'
+    '<defaultgrade>1</defaultgrade><single>true</single>'
+    '<answer fraction="100"><text>Correct</text></answer>'
+    '<answer fraction="0"><text>Incorrect</text></answer>'
+    '</question></quiz>'
+)
+
+
 class ReferenceCommunicator:
     def __init__(self):
         self.calls = []
@@ -207,7 +217,7 @@ class ReferencePaperTests(unittest.TestCase):
                 if "assessment style" in kwargs["system_instruction"]:
                     return original_generate(**kwargs)
                 communicator.calls.append(kwargs)
-                return "<quiz />"
+                return VALID_PAPER_XML
 
             communicator.generate = generate
             analysis = ReferenceCommunicator()
@@ -219,7 +229,7 @@ class ReferencePaperTests(unittest.TestCase):
             generator.renderer = SimpleNamespace(
                 render=lambda output, directory, stem: directory / f"{stem}.xml"
             )
-            with patch("academic_content_pipeline.content_processors.write_prompt_snapshot"):
+            with patch("academic_content_pipeline.processors.paper.write_prompt_snapshot"):
                 generator.process_spec(spec, root / "out")
             self.assertEqual(len(communicator.calls), 1)
             self.assertEqual(len(analysis.calls), 1)
@@ -242,13 +252,13 @@ class ReferencePaperTests(unittest.TestCase):
                 encoding="utf-8",
             )
             communicator = ReferenceCommunicator()
-            communicator.generate = lambda **kwargs: communicator.calls.append(kwargs) or "<quiz />"
+            communicator.generate = lambda **kwargs: communicator.calls.append(kwargs) or VALID_PAPER_XML
             generator = PaperGenerator(communicator=communicator, ocr_engine=object())
             generator.reference_profile = {"subjects": {"Physics": {
                 "style": "Paper-specific style", "chapters": {}, "examples": []
             }}}
             generator.renderer = SimpleNamespace(render=lambda output, directory, stem: directory / f"{stem}.xml")
-            with patch("academic_content_pipeline.content_processors.write_prompt_snapshot"):
+            with patch("academic_content_pipeline.processors.paper.write_prompt_snapshot"):
                 generator.process_spec(spec, root / "out")
             self.assertIn("Paper-specific style", communicator.calls[0]["contents"].text)
 
@@ -268,7 +278,7 @@ class ReferencePaperTests(unittest.TestCase):
                 (["english", "hindi"], "english_hindi"),
             ):
                 communicator = ReferenceCommunicator()
-                communicator.generate = lambda **kwargs: communicator.calls.append(kwargs) or "<quiz />"
+                communicator.generate = lambda **kwargs: communicator.calls.append(kwargs) or VALID_PAPER_XML
                 generator = PaperGenerator(
                     communicator=communicator, ocr_engine=object(), languages=languages
                 )
@@ -302,6 +312,40 @@ class ReferencePaperTests(unittest.TestCase):
             Image.new("RGB", (3, 3)).save(image)
             prepare_reference(paper, ["Physics"], communicator, None, root, cache)
             self.assertEqual(len(communicator.calls), 2)
+
+    def test_reference_analysis_cache_tracks_prompt_changes(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            paper = root / "paper.md"
+            paper.write_text("# Physics\n1. A circuit question.", encoding="utf-8")
+            prompt_root = root / "prompts"
+            prompt = prompt_root / "commands/generate-paper/reference_runtime.md"
+            prompt.parent.mkdir(parents=True)
+            original = (
+                Path(__file__).resolve().parents[1]
+                / "prompts/commands/generate-paper/reference_runtime.md"
+            ).read_text(encoding="utf-8")
+            prompt.write_text(original, encoding="utf-8")
+            communicator = ReferenceCommunicator()
+            cache = root / "profile.json"
+            with patch("academic_content_pipeline.reference_paper.PROMPT_ROOT", prompt_root), \
+                    patch("academic_content_pipeline.prompt_sections.PROMPT_ROOT", prompt_root):
+                prepare_reference(paper, ["Physics"], communicator, None, root, cache)
+                prepare_reference(paper, ["Physics"], communicator, None, root, cache)
+                self.assertEqual(len(communicator.calls), 1)
+                prompt.write_text(original + "\n<!-- changed -->\n", encoding="utf-8")
+                prepare_reference(paper, ["Physics"], communicator, None, root, cache)
+                self.assertEqual(len(communicator.calls), 2)
+                legacy = json.loads(cache.read_text(encoding="utf-8"))
+                legacy["identity"].pop("prompt_sha256")
+                cache.write_text(json.dumps(legacy), encoding="utf-8")
+                with self.assertLogs("academic_content_pipeline", level="WARNING") as logs:
+                    prepare_reference(paper, ["Physics"], communicator, None, root, cache)
+                self.assertEqual(len(communicator.calls), 2)
+                self.assertIn("without a prompt fingerprint", "\n".join(logs.output))
+                self.assertNotIn(
+                    "prompt_sha256", json.loads(cache.read_text(encoding="utf-8"))["identity"]
+                )
 
     def test_pdf_reference_inputs_and_xml_rejected(self):
         with tempfile.TemporaryDirectory() as temporary_directory:

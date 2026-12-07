@@ -1,5 +1,5 @@
 # Type allocations are provisional review estimates, not measured historical frequencies.
-# Structure based on prompts/instructions/wbjee/mathematics.md.
+# Structure based on prompts/exams/instructions/wbjee/mathematics.md.
 schema_version: '1.0'
 exam_name: WBJEE
 paper_title: Mathematics
@@ -134,7 +134,7 @@ sections:
 subjects:
   - name: Mathematics
     total_questions: 75
-    syllabus_file: prompts/generator/syllabus/wbjee/mathematics.md
+    syllabus_file: prompts/exams/syllabus/wbjee/mathematics.md
 question_types:
   mode: exact
   types:

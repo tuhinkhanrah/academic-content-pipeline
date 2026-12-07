@@ -36,14 +36,14 @@ Teach the chapter or syllabus content, then assess understanding with original p
 - Every SVG root must have `viewBox`, `width="100%"`, `height="auto"`, and `xmlns="http://www.w3.org/2000/svg"`.
 - Never put LaTeX, MathJax delimiters, or TeX commands inside SVG `<text>` nodes. Render equations in HTML outside the SVG.
 - Use concise, plain Unicode SVG labels and keep all SVG content within the viewBox.
-- **STRICT NEGATIVE RULE — NEVER put ANY translated word, phrase, sentence, label, caption, unit, or explanation inside MathJax `\text{...}`, `\textnormal{...}`, `\textrm{...}`, `\mathrm{...}` used as text, `\mbox{...}`, `\operatorname{...}`, or in subscripts/superscripts.** This prohibition applies to every language and every script; do not make exceptions.
-- Keep translated prose entirely in ordinary HTML outside `\(...\)` and `\[...\]`. Put only variables, operators, symbols, numbers, neutral ASCII abbreviations, and units in MathJax. Do not write a translated label in `\text`, even as a subscript or in a display equation. For example, write `Bond order: \(BO=(N_b-N_a)/2\)`, not `\(\mathrm{bond order}=(N_b-N_a)/2\)`.
-- **Before finalizing, search every MathJax expression for `\text`, `\textnormal`, `\textrm`, `\mathrm`, `\mbox`, `\operatorname`, and translated-script characters.** Any translated text found inside math is a generation failure: move the text outside, preserve the equation, and return only the corrected HTML.
+- **STRICT NEGATIVE RULE — Never place natural-language words, labels, captions, explanations, or translated unit names inside MathJax**, including in `\text{...}`, `\textnormal{...}`, `\textrm{...}`, `\mathrm{...}`, `\mbox{...}`, `\operatorname{...}`, subscripts or superscripts. Keep such prose in ordinary HTML outside the math delimiters, in every language and script.
+- Mathematical variables, numbers, operators, standard scientific notation, chemical symbols and unit symbols are allowed inside MathJax. For example, `\(5\,\mathrm{kg}\)` and `\(\mathrm{CO_2}\)` are valid; `kg` is a unit symbol, not a translated unit name. Standard symbolic subscripts such as \(N_b\) are also valid.
+- **Before finalizing, inspect every MathJax expression, including text commands and subscripts/superscripts.** Move natural-language text outside the expression while preserving the equation; do not remove valid scientific or unit symbols merely because they use `\mathrm`.
 
 [SCIENTIFIC SYMBOLS AND HTML-SAFE UNITS]
 - The output is HTML rendered by a browser and then printed to PDF. Never leave raw LaTeX symbol commands in ordinary HTML text.
 - Use Unicode characters or HTML entities for scientific symbols and units in prose: `Å` (ångström), `°` (degree), `±` (plus/minus), `×` (multiplication), `µ` (micro prefix), and `Ω` (ohm). Do not emit `\AA`, `\degree`, `\pm`, `\times`, `\mu`, or `\Omega` as visible raw text.
-- For equations, use MathJax-compatible LaTeX only inside `\( ... \)` or `\[ ... \]`. Use `\mathrm{}` with Unicode-safe characters for units, such as `\(500\,\mathrm{Å}\)`.
+- For equations, use MathJax-compatible LaTeX only inside `\( ... \)` or `\[ ... \]`. Use `\mathrm{}` for unit symbols, such as `\(500\,\mathrm{Å}\)`, not translated unit names.
 - Apply context carefully: `\mu` is valid for the Greek variable mu in MathJax, while `µ` is the micro prefix in a unit; `\times` is valid as a MathJax operator but use `×` in normal HTML prose.
 - Prefer Unicode or HTML entities for scientific symbols in prose and SVG labels; use MathJax for expressions requiring structured notation.
 - Preserve scientific meaning and exact notation, including capitalization, signs, subscripts, superscripts, and units. Never substitute a visually similar but different symbol.

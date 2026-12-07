@@ -102,7 +102,7 @@ HTML image/formula rendering, Moodle question semantics, or negative marking.
 The [course proposal generator](https://github.com/tuhinkhanrah/bosonance-moodle-cli/blob/main/scripts/course-template-generator/README.md)
 consumes this index; it does not duplicate PDF/YAML discovery.
 
-For new Moodle XML, the default [tagging instructions](prompts/core/naming_and_tags_rules.md)
+For new Moodle XML, the default [tagging instructions](prompts/shared/core/naming_and_tags_rules.md)
 use kebab-case tag keys and values, such as `standard:neet-ug` and
 `typology:calculation-mcq`. The typology values correspond to the canonical
 question-type catalog; Moodle's XML question type is a separate field. AI
@@ -565,16 +565,69 @@ of correctness or human approval. The review does not modify the tutorial.
 It uses the configured backend in a fresh request, not an independently
 verified reference source.
 
+For automated correction, use `--fix-tutorial` with `agent` mode and the HTML
+engine. It requests code execution for applicable calculations, generates a
+draft, reviews it in a new review-and-fix agent session, and, if `"blocking"`
+findings are reported, keeps that same agent session and cached context across
+up to three correction rounds—applying localized search/replace HTML edits and
+running a targeted verification review after each round. `"advisory"` findings
+are recorded in the JSON report without blocking completion once `"blocking"`
+findings reach zero. Corrected HTML is validated before each review. Identical
+blocking findings in consecutive reviews stop the process early; remaining
+blocking findings after three corrections or invalid responses stop generation
+before rendering. The original draft, review prompts, responses, reports, raw
+edit payloads and corrected responses remain under `.tmp/reviews`. This option
+implies `--review-tutorial` and adds up to seven requests after generation.
+
+The managed Antigravity agent already reasons and supports code execution; the
+documented agent configuration does not expose a thinking-level switch. This
+option explicitly supplies the code-execution tool, rather than enabling web
+search tools. The log reports visible tool calls and results, and warns if a
+call and result are not both visible. Tool availability does not guarantee that each
+calculation was checked, and a clean AI review is not proof of factual accuracy,
+source approval or correct code. Review and corrections can increase cost and
+latency. These options affect new generations, not existing tutorials or
+already-running processes.
+
 Existing tutorials are skipped by the mirrored runner based on their filenames,
 even when the syllabus or prompts have changed. Source sidecars and the offline
 index track source hashes, not prompt/profile versions or expert approval. Review
 existing artifacts and use `--force` only when intentionally replacing them.
 
+To review and correct an existing HTML tutorial without regenerating it:
+
+```bash
+python -m academic_content_pipeline.unified_pipeline agent generate-tutorial \
+  --input-file ../chapters/kinematics.yaml \
+  --fix-existing-html output/tutorials/kinematics/kinematics_jee_advanced_english.html \
+  --standards jee_advanced --languages english
+```
+
+The source must correspond to the tutorial and the languages and standard must
+match it. The original HTML is saved under its `.tmp/reviews` directory. Only a
+corrected draft that passes structural checks and has zero remaining `"blocking"`
+findings in its verification review replaces the HTML; an initial review with
+zero `"blocking"` findings leaves it untouched. Unchanged blocking findings,
+blocking findings remaining after three corrections, invalid output, or a
+source/HTML change detected during review stops replacement. When a corrected
+draft still has blocking findings, a `.resume.json` checkpoint is saved alongside
+its review report and draft, and its path is logged. Resume it with the same
+arguments plus `--resume-tutorial-review PATH`. The source file, original HTML,
+review settings, source text, source images, report and draft must still match;
+a resumed run starts a new three-correction budget. Checkpoints made before this
+feature cannot be resumed because they lack the required original-file identity.
+Local diagrams linked from the HTML are not checked for changes.
+The source sidecar is not rewritten: a missing or mismatched
+sidecar produces a warning. A PDF beside a corrected HTML becomes stale and
+must be re-rendered separately. Do not review or generate the same output
+concurrently. Existing diagrams linked to local files are not separately
+attached to the review request.
+
 ```bash
 python -m academic_content_pipeline.unified_pipeline agent generate-tutorial \
   --input-file ../chapters/kinematics.md \
   --output-dir output/tutorials \
-  --generate-pdf --review-tutorial \
+  --generate-pdf --fix-tutorial \
   --pdf-engine html
 ```
 
@@ -586,9 +639,12 @@ python -m academic_content_pipeline.unified_pipeline agent generate-tutorial \
 | `--title TEXT` | Set the tutorial title. | None |
 | `--generate-pdf` | Render the generated tutorial to PDF. | False |
 | `--review-tutorial` | Run an additional AI review of the generated draft. | False |
+| `--fix-tutorial` | Agent HTML generation: review and correct up to three times; implies `--review-tutorial`. | False |
+| `--fix-existing-html PATH` | Review and correct existing HTML against the chapter `--input-file`, without regeneration. | None |
+| `--resume-tutorial-review PATH` | Resume existing-HTML correction from a saved `.resume.json` checkpoint. | None |
 | `--render-pdf` | Render existing HTML input to PDF beside the HTML; do not run AI generation. | False |
 
-`--render-pdf` requires `--pdf-engine html`, exactly one HTML input source, and cannot be combined with `--generate-pdf` or `--review-tutorial`.
+`--render-pdf` requires `--pdf-engine html`, exactly one HTML input source, and cannot be combined with `--generate-pdf`, `--review-tutorial`, `--fix-tutorial`, or `--fix-existing-html`. Existing-HTML correction requires `agent` mode and cannot be combined with `--generate-pdf`.
 
 ### `translate-artifacts`
 
@@ -655,14 +711,14 @@ These options are available to task subcommands.
 | `--verbose` | Enable verbose debug logging. | False |
 | `--prompt PATH` | Override the main prompt or exam profile Markdown file. | Task-specific built-in prompt |
 | `--instruction-file PATH` | Use an exam instruction Markdown file. | None |
-| `--xml-rules PATH` | Moodle XML generation rules. | `prompts/core/moodle_xml_rules.md` |
-| `--xml-extraction-rules PATH` | Moodle XML extraction rules. | `prompts/core/moodle_xml_extraction_rules.md` |
-| `--tags-rules PATH` | Naming and tag rules. | `prompts/core/naming_and_tags_rules.md` |
-| `--templates PATH` | Moodle XML templates. | `prompts/core/moodle_xml_templates.md` |
+| `--xml-rules PATH` | Moodle XML generation rules. | `prompts/shared/core/moodle_xml_rules.md` |
+| `--xml-extraction-rules PATH` | Moodle XML extraction rules. | `prompts/shared/core/moodle_xml_extraction_rules.md` |
+| `--tags-rules PATH` | Naming and tag rules. | `prompts/shared/core/naming_and_tags_rules.md` |
+| `--templates PATH` | Moodle XML templates. | `prompts/shared/core/moodle_xml_templates.md` |
 | `--pdf-rules PATH` | Explicit PDF rules override. | None |
-| `--pdf-rules-html PATH` | HTML PDF rules. | `prompts/core/pdf_html_rules.md` |
-| `--pdf-rules-tex PATH` | TeX PDF rules. | `prompts/core/pdf_tex_rules.md` |
-| `--reasoning-rules PATH` | Step-by-step reasoning and solution rules. | `prompts/core/reasoning_rules.md` |
+| `--pdf-rules-html PATH` | HTML PDF rules. | `prompts/shared/core/pdf_html_rules.md` |
+| `--pdf-rules-tex PATH` | TeX PDF rules. | `prompts/shared/core/pdf_tex_rules.md` |
+| `--reasoning-rules PATH` | Step-by-step reasoning and solution rules. | `prompts/shared/core/reasoning_rules.md` |
 | `--question-types PATH` | Question-type catalog YAML in `question-types` format. | Built-in catalog |
 | `--model-name NAME` | Gemini model name. | `gemini-flash-latest` |
 | `--ocr-model NAME`, `--model NAME` | Mistral OCR model name. | `MISTRAL_OCR_MODEL` or `mistral-ocr-latest` |
@@ -1208,12 +1264,20 @@ python scripts/run_path_mirrored_artifact_translation.py \
 python scripts/run_path_mirrored_tutorial.py \
   --source-root ../chapters \
   --output-root output/tutorials \
-  --mode agent
+  --mode agent --fix-tutorial
 ```
+
+For already-generated HTML, use the same source and output roots and language
+selection with `--mode agent --fix-existing-tutorial` instead. It matches each
+source to its exact mirrored HTML filename, skips missing matches without
+generating them, and fails if multiple sources map to one HTML. Use `--dry-run`
+to inspect the selected files. Do not run it on outputs being generated or
+edited concurrently; `--force` and `--generate-pdf` are not supported in this
+mode. Re-render any stale PDFs separately.
 
 | Option | Purpose | Default |
 |---|---|---|
-| `--source-root PATH` | Required root containing PDF/Markdown sources, or HTML files for `--render-pdf`. | None |
+| `--source-root PATH` | Required root containing PDF/Markdown/YAML sources, or HTML files for `--render-pdf`. | None |
 | `--output-root PATH` | Mirrored tutorial output root. | None |
 | `--mode context\|agent\|remote\|batch\|sequential` | AI communication mode. | `context` |
 | `--languages LANGUAGES` | Comma-separated target languages. | `english` |
@@ -1230,6 +1294,8 @@ python scripts/run_path_mirrored_tutorial.py \
 | `--force` | Regenerate matching tutorial output. | False |
 | `--generate-pdf` | Render generated tutorials to PDF. | False |
 | `--review-tutorial` | Run an additional AI review for each newly generated draft. | False |
+| `--fix-tutorial` | Review, correct and re-review newly generated agent HTML tutorials. | False |
+| `--fix-existing-tutorial` | Review and correct matching existing agent HTML tutorials without regeneration. | False |
 | `--render-pdf` | Re-render existing HTML to PDFs beside it without AI generation. | False |
 | `--disable-ocr-cache` | Force fresh Mistral OCR. | False |
 | `--verbose` | Print inferred per-file metadata. | False |
@@ -1335,7 +1401,13 @@ python scripts/cleanup.py all
   ```
 
   The generator includes the corresponding grading instructions and validates newly generated single-choice XML. Multiple profiles are supported through the per-question policy tags above; numerical tolerances and answer correctness must still be reviewed. XML validation failures, including invalid policy assignments, trigger up to three generation attempts; invalid full-paper responses are retained under `.failed/` and are not published to the successful-response cache. A failed cached override is rejected without making a new AI call.
-- Prompt rules are under `prompts/core/`, `prompts/extractor/`, `prompts/generator/`, `prompts/instructions/`, and `prompts/translator/`.
+- Prompts are organized by command under `prompts/commands/`, with shared rules in
+  `prompts/shared/` and exam profiles in `prompts/exams/`. See
+  [the prompt guide](prompts/README.md) for compatibility paths and cache behavior.
+- Chapter question generation is organized in `processors/questions.py` (workflow),
+  `processors/question_requests.py` (model requests and caches), and
+  `processors/question_types_workflow.py` (per-type outputs and checkpoints).
+  Existing `content_processors` imports remain available for compatibility.
 - Mirrored question generation, extraction, and paper generation rebuild combined XML only when `--rebuild-combined-xml` is supplied.
 - Run `python scripts/rebuild_combined_moodle_xml.py --output-root PATH [--subtree RELATIVE_PATH]` to rebuild hierarchical combined XML from existing outputs.
 - Do not import individual source XML and an ancestor combined XML together unless duplicate questions are intentional.

@@ -22,12 +22,14 @@ import xml.etree.ElementTree as ET
 
 from .resource_paths import resource_path
 from .grading_rules import moodle_grading_instructions
+from .prompt_sections import load_prompt_section, load_prompt_template, prompt_fragment
+from .prompt_paths import canonical_prompt_path, legacy_prompt_path
 
 logger = logging.getLogger("academic_content_pipeline")
 
 PROMPT_ROOT = Path(__file__).resolve().parents[2] / "prompts"
 LANGUAGE_CATALOG_PATH = resource_path("catalogs/languages.yaml")
-LANGUAGE_RULES_PATH = PROMPT_ROOT / "core" / "language_rules.md"
+LANGUAGE_RULES_PATH = PROMPT_ROOT / "shared" / "core" / "language_rules.md"
 
 
 def configuration_differences(
@@ -82,30 +84,6 @@ def configuration_differences(
     if saved != current:
         return [f"{path}: saved={format_value(saved)}, requested={format_value(current)}"]
     return []
-
-
-def load_prompt_template(template_path: Union[Path, str], **values: str) -> str:
-    """Load a UTF-8 prompt template and replace its named placeholders."""
-    template = Path(template_path).read_text(encoding="utf-8")
-    for key, value in values.items():
-        template = template.replace("{{" + key + "}}", str(value))
-    return template.strip()
-
-
-def load_prompt_section(template_path: Union[Path, str], heading: str, **values: str) -> str:
-    """Load one Markdown level-three section from a prompt template."""
-    template = Path(template_path).read_text(encoding="utf-8")
-    match = re.search(
-        rf"^### {re.escape(heading)}\s*$\n(.*?)(?=^### |\Z)",
-        template,
-        flags=re.MULTILINE | re.DOTALL,
-    )
-    if not match:
-        raise ValueError(f"Prompt section '{heading}' not found in {template_path}")
-    section = match.group(1)
-    for key, value in values.items():
-        section = section.replace("{{" + key + "}}", str(value))
-    return section.strip()
 
 
 def _load_language_catalog() -> Dict[str, Dict[str, str]]:
@@ -351,7 +329,7 @@ def format_instruction_profile(
     output_format: str = "xml",
 ) -> str:
     """Render a structured exam profile as a readable AI instruction contract."""
-    lines = ["## STRUCTURED EXAM PROFILE"]
+    lines = [prompt_fragment("shared/core/runtime_fragments.md", "profile-heading")]
     exam = profile.get("exam", {})
     for label, key in (("Exam", "name"), ("Paper", "paper_name"), ("Duration", "duration_minutes"), ("Total Marks", "total_marks")):
         if key in exam:
@@ -420,8 +398,8 @@ def format_instruction_profile(
         [
             "",
             "### PROFILE COMPLIANCE",
-            "Treat this profile as authoritative. Do not change section counts, numbering, scoring, instructions, or allowed question types.",
-            "Place the paper header and examination instructions before the first question for PDF output.",
+            prompt_fragment("shared/core/runtime_fragments.md", "profile-compliance"),
+            prompt_fragment("shared/core/runtime_fragments.md", "profile-pdf-header"),
         ]
     )
     return "\n".join(lines)
@@ -490,10 +468,13 @@ def assemble_prompt_files(
     """Combines specified prompt markdown files into a single context string."""
     engine_name = "LaTeX (XeLaTeX)" if pdf_engine == "tex" else "HTML5 (KaTeX)"
     top_contract = (
-        f"# SYSTEM INSTRUCTIONS & PIPELINE RULES\n"
-        f"TARGET FORMAT: Complete standalone {engine_name} document.\n"
+        prompt_fragment(
+            "shared/core/runtime_fragments.md",
+            "system-pdf-heading",
+            engine_name=f'{engine_name}',
+        )
         if output_format == "pdf"
-        else "# SYSTEM INSTRUCTIONS & PIPELINE RULES\n"
+        else prompt_fragment("shared/core/runtime_fragments.md", "system-heading")
     )
     content_blocks = [top_contract]
 
@@ -549,7 +530,7 @@ def assemble_prompt_files(
         filepath = rule_files.get(name)
         if name not in valid_keys or not filepath:
             continue
-        path = Path(filepath)
+        path = canonical_prompt_path(filepath)
         path_key = str(path.resolve())
         if path_key in seen_rule_paths:
             continue
@@ -559,7 +540,7 @@ def assemble_prompt_files(
                 content = f.read()
 
             label = purpose_labels.get(name, "Prompt file")
-            rel_path = path.as_posix()
+            rel_path = legacy_prompt_path(path).as_posix()
             if name == "main_prompt":
                 content_blocks.append(f"## {label}: {rel_path}\n\n{content}\n\n---\n")
                 if instruction_page_summary:
@@ -567,55 +548,17 @@ def assemble_prompt_files(
             else:
                 content_blocks.append(f"## {label}: {rel_path}\n\n{content}\n\n---\n")
         else:
-            logger.warning(f"Prompt file '{filepath}' not found. Skipping.")
+            raise FileNotFoundError(f"Prompt file not found: {filepath}")
 
     if mode == "extract" and output_format != "pdf":
-        content_blocks.append("""
-## CRITICAL EXTRACTION OVERRIDE RULE FOR DIAGRAMS & IMAGES:
-1. DO NOT GENERATE INLINE <svg> CODE IN EXTRACTION MODE!
-2. All diagrams, circuits, graphs, and figures are provided as attached images with reference IDs (e.g., img-0.jpeg, img-1.jpeg).
-3. Whenever a question or option refers to a visual diagram, circuit, graph, or figure, embed it using:
-   <img src="@@PLUGINFILE@@/EXACT_IMAGE_ID.jpeg" />
-4. DO NOT write <file> or Base64 payload tags! The Python post-processor will read the local image files and inject the <file> Base64 nodes automatically.
----
-""")
+        content_blocks.append(prompt_fragment("shared/core/runtime_fragments.md", "extraction-image-override"))
     elif output_format == "pdf":
         if pdf_engine == "tex":
-            content_blocks.append("""
-## CRITICAL LATEX OUTPUT OVERRIDE RULE:
-1. TARGET FORMAT: Output a complete, standalone, compilable LaTeX document starting with `\\documentclass{article}` and ending with `\\end{document}`.
-2. STRICT PROHIBITIONS:
-    - NEVER output HTML tags (`<!DOCTYPE html>`, `<html>`, `<p>`, `<div>`, `<hr/>`, `<b>`, `<br/>`).
-3. USE NATIVE LATEX:
-   - For bold: `\\textbf{...}`
-   - For italic: `\\textit{...}`
-   - For choices/lists: `\\begin{enumerate}` / `\\item`
-   - For spacing: `\\par\\medskip`
-   - For math: `$ ... $` or `\\[ ... \\]`
----
-""")
+            content_blocks.append(prompt_fragment("shared/core/runtime_fragments.md", "tex-override"))
         else:
-            content_blocks.append("""
-## CRITICAL HTML5 OUTPUT OVERRIDE RULE:
-1. TARGET FORMAT: Output a complete, standalone, valid HTML5 document starting with `<!DOCTYPE html><html>` and ending with `</html>`.
-2. STRICT PROHIBITIONS:
-    - NEVER output LaTeX document preambles (`\\documentclass`, `\\begin{document}`).
-3. USE CLEAN HTML5:
-   - Include KaTeX and Google Web Fonts in `<head>`.
-   - Use `$ ... $` and `$$ ... $$` for math.
----
-""")
+            content_blocks.append(prompt_fragment("shared/core/runtime_fragments.md", "html-override"))
         if mode == "extract":
-            content_blocks.append(f"""
-## CRITICAL EXTRACTION PDF OVERRIDE RULE:
-1. Preserve source visuals when they are required to understand a question.
-2. In HTML, reference supplied images by their exact attachment filename using relative `<img src=\"FILENAME\" />` paths.
-3. In TeX, reference supplied images by their exact attachment filename using `\\includegraphics{{FILENAME}}`.
-4. Do not synthesize a replacement visual when the supplied source image is needed for faithful extraction.
-5. Keep all extracted questions in source order and include the complete answer key and reasoning required by `reasoning_rules.md`.
-6. Do not invent exam title, subject, duration, marks, class, or other metadata that is not present in the supplied source or runtime parameters.
----
-""")
+            content_blocks.append(prompt_fragment("shared/core/runtime_fragments.md", "extraction-pdf-override"))
 
     return "\n".join(content_blocks)
 
@@ -656,7 +599,12 @@ def build_language_instructions(
             f"\\newfontfamily\\{cfg['cmd']}[Script={cfg['script']},AutoFakeBold=true,AutoFakeSlant=true]{{{cfg['font']}}}"
         )
         font_notes.append(
-            f"   - Wrap translated {lang.capitalize()} text in `{{\\{cfg['cmd']} ...}}`; keep Latin labels and formulas outside that font block."
+            prompt_fragment(
+                "shared/core/runtime_fragments.md",
+                "font-usage",
+                language=f'{lang.capitalize()}',
+                font_command=f"{cfg['cmd']}",
+            )
         )
 
     return load_prompt_section(

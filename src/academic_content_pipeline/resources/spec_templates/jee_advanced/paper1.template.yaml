@@ -1,5 +1,5 @@
 # Type allocations are provisional review estimates, not measured historical frequencies.
-# Structure based on prompts/instructions/jee_advanced/paper1.md.
+# Structure based on prompts/exams/instructions/jee_advanced/paper1.md.
 schema_version: '1.0'
 exam_name: JEE Advanced
 paper_title: Paper 1
@@ -221,13 +221,13 @@ sections:
 subjects:
   - name: Mathematics
     total_questions: 16
-    syllabus_file: prompts/generator/syllabus/jee_advanced/mathematics.md
+    syllabus_file: prompts/exams/syllabus/jee_advanced/mathematics.md
   - name: Physics
     total_questions: 16
-    syllabus_file: prompts/generator/syllabus/jee_advanced/physics.md
+    syllabus_file: prompts/exams/syllabus/jee_advanced/physics.md
   - name: Chemistry
     total_questions: 16
-    syllabus_file: prompts/generator/syllabus/jee_advanced/chemistry.md
+    syllabus_file: prompts/exams/syllabus/jee_advanced/chemistry.md
 question_types:
   mode: exact
   types:

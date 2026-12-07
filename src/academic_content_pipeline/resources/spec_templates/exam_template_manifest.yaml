@@ -5,7 +5,7 @@ exams:
     test_count: 50
     uniqueness_scope: all_papers
     instructions:
-      - prompts/instructions/neet_ug/neet_ug.md
+      - prompts/exams/instructions/neet_ug/neet_ug.md
     papers:
       - id: full_paper
         spec: neet_ug/neet_ug.template.yaml
@@ -24,7 +24,7 @@ exams:
         Physics: statement-based-2
         Chemistry: statement-based-2
     instructions:
-      - prompts/instructions/jee_main/jee_main.md
+      - prompts/exams/instructions/jee_main/jee_main.md
     papers:
       - id: paper1
         spec: jee_main/jee_main.template.yaml
@@ -43,8 +43,8 @@ exams:
         Physics: statement-based-2
         Chemistry: statement-based-2
     instructions:
-      - prompts/instructions/jee_advanced/paper1.md
-      - prompts/instructions/jee_advanced/paper2.md
+      - prompts/exams/instructions/jee_advanced/paper1.md
+      - prompts/exams/instructions/jee_advanced/paper2.md
     papers:
       - id: paper1
         spec: jee_advanced/paper1.template.yaml
@@ -66,8 +66,8 @@ exams:
         Physics: statement-based-2
         Chemistry: statement-based-2
     instructions:
-      - prompts/instructions/wbjee/mathematics.md
-      - prompts/instructions/wbjee/physics_chemistry.md
+      - prompts/exams/instructions/wbjee/mathematics.md
+      - prompts/exams/instructions/wbjee/physics_chemistry.md
     papers:
       - id: mathematics
         spec: wbjee/mathematics.template.yaml

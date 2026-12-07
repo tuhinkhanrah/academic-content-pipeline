@@ -8,6 +8,7 @@ from typing import Any
 
 from .extraction_grading import apply_extraction_grading, validate_grading_contract, validate_grading_policy
 from .grading_rules import grading_rule, moodle_grading_instructions
+from .prompt_sections import prompt_fragment
 
 
 def grading_policies(spec: dict[str, Any]) -> list[dict[str, Any]]:
@@ -42,19 +43,10 @@ def generation_grading_contract(spec: dict[str, Any]) -> str:
     if not policies:
         return ""
     lines = [
-        "### MACHINE-READABLE MOODLE GRADING CONTRACT",
-        "For each question include exactly one Moodle tag grading-policy:policy-N "
-        "from the list below. Follow its section and question count where specified. "
-        "Never infer a grading policy from an exam name or silently substitute another policy.",
-        "For choice questions emit multichoice with single=true for single-choice "
-        "policies and single=false for multiple-response policies, even if only one "
-        "option is correct. Identify ALL correct options with positive answer fractions "
-        "(total 100); mark every incorrect option with a zero or negative fraction. "
-        "For numerical questions emit numerical with accepted values, fraction=100, "
-        "and explicit non-negative tolerances. The pipeline applies the policy and "
-        "selects the final qtype; do not invent correctness or grading.",
-        "The catalog's native XML skeleton is an intermediate content format: "
-        "the policy below determines the final Moodle grading type.",
+        prompt_fragment("shared/grading/runtime_fragments.md", "generated-contract-heading"),
+        prompt_fragment("shared/grading/runtime_fragments.md", "generated-policy-assignment"),
+        prompt_fragment("shared/grading/runtime_fragments.md", "generated-answer-format"),
+        prompt_fragment("shared/grading/runtime_fragments.md", "generated-type-precedence"),
     ]
     for index, policy in enumerate(policies, 1):
         lines.append(f"- grading-policy:policy-{index}: {json.dumps(policy, sort_keys=True)}")

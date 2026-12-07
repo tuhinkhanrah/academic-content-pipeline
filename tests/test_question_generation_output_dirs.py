@@ -78,6 +78,12 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
             types = {q.get("type") for path in paths if path.suffix == ".xml"
                      for q in ET.parse(path).getroot() if q.get("type") != "category"}
             self.assertEqual(types, {"bsconditional", "bsnegativenum"})
+            self.assertIn("Easy 20%, Medium 50%, Hard 30%", calls[0]["contents"].text)
+            self.assertIn(
+                "Chapter Questions (1 questions total): Easy = exactly 0 questions (20%); "
+                "Medium = exactly 1 questions (50%); Hard = exactly 0 questions (30%).",
+                calls[0]["contents"].text,
+            )
             generator.process_file(source, root / "output")
             self.assertEqual(len(calls), 3)
 
@@ -400,7 +406,7 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
                 seen.append(ET.fromstring(artifact))
                 return artifact
 
-            with patch("academic_content_pipeline.content_processors.translate_assessment_artifact", side_effect=translate):
+            with patch("academic_content_pipeline.processors.question_types_workflow.translate_assessment_artifact", side_effect=translate):
                 paths = QuestionGenerator(**options, translate_to=["bengali"]).process_file(source, root / "out")
             self.assertEqual(len(seen), 1)
             self.assertEqual([q.get("type") for q in seen[0]], ["multichoice"])
@@ -676,6 +682,7 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
             ):
                 QuestionGenerator(
                     communicator=SimpleNamespace(generate=fail_second_chunk),
+                    rules_dict={"main_prompt": Path("prompts/generator/xml/question_generator.md")},
                     **options,
                 ).process_file(source, output_dir)
 
@@ -705,6 +712,7 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
 
             paths = QuestionGenerator(
                 communicator=SimpleNamespace(generate=finish_second_chunk),
+                rules_dict={"main_prompt": Path("prompts/commands/generate-questions/xml/question_generator.md")},
                 **options,
             ).process_file(source, output_dir)
             final_xml = next(path for path in paths if path.name.endswith("conceptual_mcq.xml"))
@@ -832,7 +840,7 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
                 source_root=root,
             )
             with patch(
-                "academic_content_pipeline.content_processors.translate_assessment_artifact",
+                "academic_content_pipeline.processors.questions.translate_assessment_artifact",
                 side_effect=lambda communicator, artifact, *args, **kwargs: artifact,
             ):
                 paths = generator.process_file(source, root / "out")
@@ -1351,6 +1359,14 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
         instruction = build_tutorial_language_instruction(["bengali"], "tex")
         self.assertIn("preserve the chapter structure", instruction)
 
+    def test_multilingual_tutorial_rules_apply_to_every_requested_language(self):
+        for languages in (["english", "hindi"], ["english", "hindi", "bengali"]):
+            with self.subTest(languages=languages):
+                instruction = build_tutorial_language_instruction(languages, "html")
+                self.assertIn(f"Requested languages: {', '.join(languages)}.", instruction)
+                self.assertIn("blocks in each other requested language", instruction)
+                self.assertNotIn("each other Hindi language", instruction)
+
     def test_tutorial_is_rendered_in_source_work_directory(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
@@ -1420,6 +1436,10 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
                 self.assertEqual(tutorial_batch_main(args + ["--force", "--review-tutorial"]), 0)
                 self.assertIn("--review-tutorial", execute.call_args.args[0])
 
+            with patch("run_path_mirrored_tutorial.execute_command", return_value=0) as execute:
+                self.assertEqual(tutorial_batch_main(args + ["--force", "--mode", "agent", "--fix-tutorial"]), 0)
+                self.assertIn("--fix-tutorial", execute.call_args.args[0])
+
             (output_parent / "kebo101" / "kebo101_neet_ug_english.pdf").write_bytes(b"pdf")
             with patch("run_path_mirrored_tutorial.execute_command", return_value=0) as execute:
                 self.assertEqual(tutorial_batch_main(args + ["--generate-pdf"]), 0)
@@ -1444,6 +1464,81 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
             self.assertFalse((output / "tutorial.pdf").exists())
             run.assert_not_called()
 
+    def test_tutorial_batch_fix_existing_matches_only_requested_language_and_source(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source_root = root / "jee-advanced" / "class11"
+            source = source_root / "physics" / "unit.yaml"
+            source.parent.mkdir(parents=True)
+            source.write_text(
+                "schema_version: 1\ndocument_type: chapter-syllabus\nid: unit\ntitle: Unit\n"
+                "order: 1\nplaceholder: false\ntopics:\n- title: Units\n  subtopics: [SI units]\n",
+                encoding="utf-8",
+            )
+            target = root / "output" / "physics" / "unit" / "unit_jee_advanced_english.html"
+            target.parent.mkdir(parents=True)
+            target.write_text("existing", encoding="utf-8")
+            other = target.with_name("unit_jee_advanced_english_hindi.html")
+            other.write_text("other", encoding="utf-8")
+            args = ["--source-root", str(source_root), "--output-root", str(root / "output"),
+                    "--mode", "agent", "--fix-existing-tutorial"]
+            with patch("run_path_mirrored_tutorial.execute_command", return_value=0) as execute:
+                self.assertEqual(tutorial_batch_main(args), 0)
+                command = execute.call_args.args[0]
+                self.assertEqual(command[command.index("--input-file") + 1], str(source))
+                self.assertEqual(command[command.index("--fix-existing-html") + 1], str(target))
+                self.assertNotIn("--force", command)
+            duplicate = source.with_suffix(".md")
+            duplicate.write_text("# Unit", encoding="utf-8")
+            with patch("run_path_mirrored_tutorial.execute_command", return_value=0) as execute, \
+                 patch("sys.stderr", new_callable=StringIO), self.assertRaises(SystemExit):
+                tutorial_batch_main(args)
+            execute.assert_not_called()
+            duplicate.unlink()
+            target.unlink()
+            with patch("run_path_mirrored_tutorial.execute_command", return_value=0) as execute:
+                self.assertEqual(tutorial_batch_main(args), 0)
+                execute.assert_not_called()
+
+    def test_unified_cli_routes_existing_tutorial_to_correction(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source = root / "unit.yaml"
+            source.write_text("source", encoding="utf-8")
+            html = root / "unit.html"
+            html.write_text("html", encoding="utf-8")
+            argv = ["pipeline", "agent", "generate-tutorial", "--input-file", str(source),
+                    "--fix-existing-html", str(html)]
+            with patch("sys.argv", argv), \
+                 patch.dict("os.environ", {"GEMINI_API_KEY": "test"}, clear=True), \
+                 patch("academic_content_pipeline.unified_pipeline.setup_logger"), \
+                 patch("academic_content_pipeline.unified_pipeline.build_communicator"), \
+                 patch("academic_content_pipeline.unified_pipeline.MistralOCREngine") as ocr, \
+                 patch("academic_content_pipeline.unified_pipeline.TutorialGenerator") as generator_class:
+                pipeline_main()
+            ocr.assert_not_called()
+            self.assertTrue(generator_class.call_args.kwargs["fix_tutorial"])
+            generator_class.return_value.fix_existing_html.assert_called_once_with(source, html)
+            generator_class.return_value.process_file.assert_not_called()
+
+            checkpoint = root / "review.resume.json"
+            argv.extend(["--resume-tutorial-review", str(checkpoint)])
+            with patch("sys.argv", argv), \
+                 patch.dict("os.environ", {"GEMINI_API_KEY": "test"}, clear=True), \
+                 patch("academic_content_pipeline.unified_pipeline.setup_logger"), \
+                 patch("academic_content_pipeline.unified_pipeline.build_communicator"), \
+                 patch("academic_content_pipeline.unified_pipeline.TutorialGenerator") as generator_class:
+                pipeline_main()
+            generator_class.return_value.fix_existing_html.assert_called_once_with(
+                source, html, resume_review=checkpoint,
+            )
+
+            argv = ["pipeline", "agent", "generate-tutorial", "--input-file", str(source),
+                    "--resume-tutorial-review", str(checkpoint)]
+            with patch("sys.argv", argv), patch("sys.stderr", new_callable=StringIO), \
+                 self.assertRaises(SystemExit):
+                pipeline_main()
+
     def test_pdf_renderer_still_saves_html_and_invokes_pdf_compiler(self):
         from academic_content_pipeline.output_renderers import OutputRenderer
 
@@ -1462,11 +1557,11 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
             root = Path(temporary_directory)
             source = root / "chapter.md"
             source.write_text("Chapter concepts", encoding="utf-8")
-            for generate_pdf, review in ((False, False), (True, True)):
-                with self.subTest(generate_pdf=generate_pdf, review=review):
+            for generate_pdf, review, fix in ((False, False, False), (True, True, False), (False, False, True)):
+                with self.subTest(generate_pdf=generate_pdf, review=review, fix=fix):
                     argv = [
                         "pipeline",
-                        "context",
+                        "agent" if fix else "context",
                         "generate-tutorial",
                         "--input-file",
                         str(source),
@@ -1477,6 +1572,8 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
                         argv.append("--generate-pdf")
                     if review:
                         argv.append("--review-tutorial")
+                    if fix:
+                        argv.append("--fix-tutorial")
                     with patch("sys.argv", argv), \
                          patch.dict("os.environ", {"GEMINI_API_KEY": "test", "MISTRAL_API_KEY": "test"}), \
                          patch("academic_content_pipeline.unified_pipeline.setup_logger"), \
@@ -1490,6 +1587,7 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
                         generate_pdf,
                     )
                     self.assertEqual(generator_class.call_args.kwargs["review_tutorial"], review)
+                    self.assertEqual(generator_class.call_args.kwargs["fix_tutorial"], fix)
 
     def test_tutorial_batch_render_pdf_keeps_output_beside_html(self):
         with tempfile.TemporaryDirectory() as temporary_directory:

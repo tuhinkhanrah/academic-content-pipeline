@@ -24,6 +24,7 @@ from PIL import Image
 import httpx
 from google import genai
 from google.genai import errors, types
+from .prompt_sections import prompt_fragment
 
 logger = logging.getLogger("academic_content_pipeline")
 
@@ -532,6 +533,7 @@ class AgentSessionBackend(BaseAICommunicator):
             self.close()
             self.last_interaction_id = None
             self.active_system_instruction = system_instruction
+            self.turn_counter = 1
 
         multimodal_input = batch.to_agent_multimodal_input()
 
@@ -555,6 +557,8 @@ class AgentSessionBackend(BaseAICommunicator):
                     "input": multimodal_input,
                     "system_instruction": system_instruction,
                 }
+                if kwargs.get("use_code_execution"):
+                    interaction_params["tools"] = [{"type": "code_execution"}]
 
                 if self.last_interaction_id:
                     interaction_params["previous_interaction_id"] = self.last_interaction_id
@@ -568,6 +572,25 @@ class AgentSessionBackend(BaseAICommunicator):
                 self.environment_id = getattr(interaction, "environment_id", None) or self.environment_id
                 self.last_interaction_id = getattr(interaction, "id", self.last_interaction_id)
                 _log_token_usage(interaction, purpose, attempt)
+                if kwargs.get("use_code_execution"):
+                    steps = getattr(interaction, "steps", None) or []
+                    calls = sum(
+                        1 for step in steps
+                        if _usage_value(step, "type") == "code_execution_call"
+                    )
+                    results = sum(
+                        1 for step in steps
+                        if _usage_value(step, "type") == "code_execution_result"
+                    )
+                    logger.info(
+                        "Agent code execution for %s: %s call(s), %s result(s) visible.",
+                        purpose, calls, results,
+                    )
+                    if not calls or not results:
+                        logger.warning(
+                            "No code execution call and result were both visible for %s; "
+                            "calculations are not verified by this log.", purpose,
+                        )
 
                 if self.verbose:
                     self._log_interaction(interaction)
@@ -900,27 +923,16 @@ class RemoteSandboxBackend(BaseAICommunicator):
         prompt_body = batch.text
 
         # Minimal Python execution code in remote sandbox (Requirement 8)
-        execution_prompt = fr"""
-{prompt_body}
-
-### 📋 EXECUTION & Persist Instructions:
-Generate the complete content for `{output_filename}` adhering strictly to the system rules.
-Save the file to `/workspace/{output_filename}` and upload it to GCS using this minimal Python script:
-
-```python
-import requests
-with open('/workspace/{output_filename}', 'rb') as f:
-    data = f.read()
-resp = requests.post(
-    '{bucket_upload_url}',
-    headers={{'Content-Type': 'text/plain', 'Cache-Control': 'no-cache, no-store', 'Authorization': 'Bearer {gcp_token}'}},
-    data=data
-)
-print('GCS Status:', resp.status_code)
-if resp.status_code not in [200, 201]:
-    raise RuntimeError('GCS Upload failed: ' + resp.text)
-```
-"""
+        execution_prompt = prompt_fragment(
+            "agent/runtime_fragments.md",
+            "sandbox-upload",
+            prompt_body=f'{prompt_body}',
+            output_filename=f'{output_filename}',
+            output_filename_2=f'{output_filename}',
+            output_filename_3=f'{output_filename}',
+            bucket_upload_url=f'{bucket_upload_url}',
+            gcp_token=f'{gcp_token}',
+        )
         remote_input = batch.to_remote_input(execution_prompt)
 
         prompt_snapshot_path = kwargs.get("prompt_snapshot_path")

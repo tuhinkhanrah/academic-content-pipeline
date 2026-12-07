@@ -21,7 +21,7 @@ dependencies = [
 
 [tool.setuptools]
 package-dir = {"" = "src"}
-packages = ["academic_content_pipeline"]
+packages = ["academic_content_pipeline", "academic_content_pipeline.processors"]
 
 [tool.setuptools.package-data]
 academic_content_pipeline = [

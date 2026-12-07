@@ -146,6 +146,8 @@ def command_for_input(
     render_pdf: bool = False,
     generate_pdf: bool = False,
     review_tutorial: bool = False,
+    fix_tutorial: bool = False,
+    existing_html: Path | None = None,
 ) -> List[str]:
     if render_pdf:
         command = [
@@ -204,6 +206,10 @@ def command_for_input(
         command.append("--generate-pdf")
     if review_tutorial:
         command.append("--review-tutorial")
+    if fix_tutorial:
+        command.append("--fix-tutorial")
+    if existing_html is not None:
+        command.extend(["--fix-existing-html", str(existing_html)])
     if disable_ocr_cache and input_path.suffix.lower() == ".pdf":
         command.append("--disable-ocr-cache")
     if mode == "remote":
@@ -270,6 +276,16 @@ def main(argv: List[str] | None = None) -> int:
         action="store_true",
         help="Run an additional AI review of each generated draft (an extra model request).",
     )
+    parser.add_argument(
+        "--fix-tutorial",
+        action="store_true",
+        help="Agent HTML generation: review, correct findings once, and re-review before rendering.",
+    )
+    parser.add_argument(
+        "--fix-existing-tutorial",
+        action="store_true",
+        help="Review and correct matching existing HTML files using their mirrored chapter sources.",
+    )
     parser.add_argument("--disable-ocr-cache", action="store_true", help="Force fresh Mistral OCR for PDF inputs.")
     parser.add_argument("--verbose", action="store_true", help="Print per-file inferred metadata.")
     args = parser.parse_args(argv)
@@ -282,6 +298,12 @@ def main(argv: List[str] | None = None) -> int:
         parser.error("--generate-pdf cannot be combined with --render-pdf.")
     if args.render_pdf and args.review_tutorial:
         parser.error("--review-tutorial cannot be combined with --render-pdf.")
+    if (args.fix_tutorial or args.fix_existing_tutorial) and (
+        args.render_pdf or args.mode != "agent" or args.pdf_engine != "html"
+    ):
+        parser.error("Tutorial correction requires agent mode and HTML, not --render-pdf.")
+    if args.fix_existing_tutorial and (args.generate_pdf or args.force):
+        parser.error("--fix-existing-tutorial cannot be combined with --generate-pdf or --force.")
     if args.pdf_engine == "tex" and not args.generate_pdf:
         parser.error("--pdf-engine tex requires --generate-pdf; HTML-only generation uses --pdf-engine html.")
 
@@ -297,6 +319,7 @@ def main(argv: List[str] | None = None) -> int:
 
     skipped_files: List[tuple[Path, Path]] = []
     jobs: List[tuple[Path, List[str]]] = []
+    seen_html: set[Path] = set()
     source_files = list(iter_html_files(source_root) if args.render_pdf else iter_source_files(source_root))
     if args.render_pdf and not source_files:
         parser.error(f"No HTML files found under: {source_root}")
@@ -315,7 +338,15 @@ def main(argv: List[str] | None = None) -> int:
             if not args.render_pdf and output_dir.exists()
             else None
         )
-        if existing_tutorial is not None and not args.force:
+        if args.fix_existing_tutorial and existing_tutorial is None:
+            print(f"Skipping {input_path}: matching HTML tutorial not found.")
+            continue
+        if args.fix_existing_tutorial:
+            resolved_html = existing_tutorial.resolve()
+            if resolved_html in seen_html:
+                parser.error(f"Multiple sources map to the same tutorial: {resolved_html}")
+            seen_html.add(resolved_html)
+        if not args.fix_existing_tutorial and existing_tutorial is not None and not args.force:
             print(f"Skipping {input_path}: tutorial already exists at {existing_tutorial}")
             skipped_files.append((input_path, existing_tutorial))
             continue
@@ -339,6 +370,8 @@ def main(argv: List[str] | None = None) -> int:
             render_pdf=args.render_pdf,
             generate_pdf=args.generate_pdf,
             review_tutorial=args.review_tutorial,
+            fix_tutorial=args.fix_tutorial,
+            existing_html=existing_tutorial if args.fix_existing_tutorial else None,
         )
         if args.dry_run:
             print(subprocess.list2cmdline(command))
@@ -348,6 +381,8 @@ def main(argv: List[str] | None = None) -> int:
     if args.dry_run:
         if args.render_pdf:
             print(f"Prepared {len(source_files)} HTML file(s) for PDF rendering.")
+        elif args.fix_existing_tutorial:
+            print(f"Prepared {len(seen_html)} existing tutorial(s) for review and correction.")
         else:
             output_type = (
                 "PDF" if args.pdf_engine == "tex"
@@ -357,7 +392,10 @@ def main(argv: List[str] | None = None) -> int:
             print(f"Prepared {len(source_files)} tutorial(s) for {output_type} generation.")
         return 0
     if not jobs:
-        print(f"No tutorials to generate. Skipped {len(skipped_files)} existing tutorial file(s).")
+        if args.fix_existing_tutorial:
+            print("No matching existing tutorials to review and correct.")
+        else:
+            print(f"No tutorials to generate. Skipped {len(skipped_files)} existing tutorial file(s).")
         return 0
 
     failures = 0
@@ -378,7 +416,7 @@ def main(argv: List[str] | None = None) -> int:
                 failures += 1
 
     print(
-        f"{'Rendered PDFs for' if args.render_pdf else 'Generated tutorials for'} {len(jobs) - failures} file(s); "
+        f"{'Rendered PDFs for' if args.render_pdf else 'Reviewed existing tutorials for' if args.fix_existing_tutorial else 'Generated tutorials for'} {len(jobs) - failures} file(s); "
         f"skipped {len(skipped_files)} existing tutorial file(s); "
         f"failed {failures} file(s)."
     )
