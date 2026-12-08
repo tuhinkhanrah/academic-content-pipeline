@@ -910,6 +910,8 @@ regenerate and re-extract after reviewing the source.
 | `--grading-profile-model NAME` | Independent grading-profile analysis model. | `gemini-3.5-flash-lite` |
 | `--force-grading-profile` | Force profile regeneration, independently of extraction's `--force`. | False |
 | `--default-scheme TEXT` | Fallback only when the entire paper has no scheme. | `correct +1, incorrect 0, unanswered 0` |
+| `--grading-policy PATH` | Apply one reviewed YAML policy to every PDF in the run. | None |
+| `--discover-grading-policy` | Discover each PDF's year-directory policy; requires `--use-grading-profile`. | False |
 | `--dry-run` | Print commands without executing extraction. | False |
 | `--force` | Re-run extraction when target XML exists. | False |
 | `--repair-invalid-xml` | Attempt AI syntax repair of malformed responses. | False |
@@ -928,6 +930,62 @@ python scripts/rebuild_combined_moodle_xml.py \
   --output-root ../question-papers-vault-moodle \
   --subtree ncert-exemplar-question-bank
 ```
+
+#### Reviewed shared marking policy
+
+`--grading-policy PATH` optionally combines a reviewed YAML policy with paper
+OCR analysis. It requires `--use-grading-profile` in extraction. The policy
+must identify the paper in the OCR, match its creation year, headings and
+question numbers, and have `reviewed: true` and a source URL. Scope mismatches
+stop processing. AI-proposed paper rules are compared per question. Matching
+complete paper rules retain paper provenance; otherwise the policy supplies
+missing marks or overrides a clearly conflicting simple rule, with an explicit
+warning and review note. If simple marks cannot be verified against the
+evidence, the policy is used with a warning. Unsupported or special rules remain
+unsupported for review instead of being overwritten. Paper proposals
+must use simple `correct N, incorrect N, unanswered N` fields supported by
+verbatim evidence; other wording is conservatively flagged. Only simple
+single-choice and numerical scoring is supported. Partial-credit rules and
+repeated question numbers within one subject require separate review. OCR and
+AI may omit rules, so all results and answers still require human review. The
+policy is not an answer key; negative numerical scoring requires the Moodle
+plugin described above.
+
+The JEE Main draft at
+`../question-papers-vault/previous-year-question-bank/jee-main/2026/grading-policy.yaml`
+is unreviewed and cannot be used until its exact official source and all rules
+are verified. To process multiple years, opt into year-directory discovery:
+
+```bash
+python scripts/run_path_mirrored_extraction.py \
+  --source-root ../question-papers-vault \
+  --subtree previous-year-question-bank/jee-main \
+  --output-root ../jee-main-question-papers-moodle \
+  --use-grading-profile \
+  --discover-grading-policy \
+  --dry-run
+```
+
+Remove `--dry-run` to run. The standalone
+`scripts/run_path_mirrored_grading_profiles.py` also accepts
+`--discover-grading-policy`; select matching source and OCR roots. Discovery
+looks for `grading-policy.yaml` in the paper's four-digit year directory within
+the source root. If no file exists, that paper uses the existing AI/default
+workflow; an unreviewed, invalid, or nonmatching policy is an error. For a
+single explicit policy, use `--grading-policy PATH` instead of discovery.
+Metadata records the policy hash, source and field
+provenance. Adding, removing or changing the policy requires profile
+regeneration (`--force-grading-profile`, or standalone `--force`); existing
+XML also requires extraction `--force`. Policy hashes participate in checkpoint
+validation. The `--default-scheme` remains unchanged when no policy is supplied.
+
+Identical resolved rules are grouped into contiguous question ranges within
+each subject and section. Exceptions, conflicts and different provenance remain
+separate. XML routing validates source question numbers against these ranges.
+Resolved policy schemes include a Moodle defaultgrade derived from their correct
+marks, explicitly overriding generic XML template grades in extraction prompts.
+Previously generated profiles are not automatically regrouped; regenerate the
+profile and re-extract existing XML to use the shorter prompt.
 
 ### OCR-only extraction
 

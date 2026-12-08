@@ -15,6 +15,47 @@ import run_path_mirrored_extraction as runner
 
 
 class ExtractionSelectionTests(unittest.TestCase):
+    def test_discovers_year_policy_per_pdf_in_mixed_year_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "jee-main"
+            for year in ("2025", "2026"):
+                paper_dir = source / year / "shift"
+                paper_dir.mkdir(parents=True)
+                (paper_dir / f"paper-{year}.pdf").write_bytes(b"pdf")
+            policy = source / "2026" / "grading-policy.yaml"
+            policy.write_text("draft", encoding="utf-8")
+            args = ["--source-root", str(source), "--output-root", str(root / "output"),
+                    "--discover-grading-policy", "--use-grading-profile", "--dry-run"]
+            output = StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(runner.main(args), 0)
+            lines = output.getvalue().splitlines()
+            line_2026 = next(line for line in lines if "paper-2026.pdf" in line)
+            line_2025 = next(line for line in lines if "paper-2025.pdf" in line)
+            self.assertIn(f"--grading-policy {policy}", line_2026)
+            self.assertNotIn("--grading-policy", line_2025)
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                runner.main(args + ["--grading-policy", str(policy)])
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                runner.main([arg for arg in args if arg != "--use-grading-profile"])
+
+    def test_policy_is_forwarded_only_with_grading_profiles(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            source.mkdir()
+            (source / "paper.pdf").write_bytes(b"pdf")
+            policy = root / "policy.yaml"
+            args = ["--source-root", str(source), "--output-root", str(root / "output"),
+                    "--grading-policy", str(policy), "--dry-run"]
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                runner.main(args)
+            output = StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(runner.main(args + ["--use-grading-profile"]), 0)
+            self.assertIn(f"--grading-policy {policy}", output.getvalue())
+
     def test_selected_files_only_and_unselected_default(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

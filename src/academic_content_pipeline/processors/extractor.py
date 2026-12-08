@@ -255,6 +255,7 @@ class QuestionPaperExtractor:
         grading_profile_model: str = DEFAULT_GRADING_PROFILE_MODEL,
         force_grading_profile: bool = False,
         default_scheme: Optional[str] = DEFAULT_SCHEME,
+        grading_policy: Optional[Path] = None,
     ):
         self.communicator = communicator
         self.page_check_communicator = page_check_communicator or communicator
@@ -289,6 +290,9 @@ class QuestionPaperExtractor:
         self.grading_profile_model = grading_profile_model
         self.force_grading_profile = force_grading_profile
         self.default_scheme = default_scheme
+        self.grading_policy = grading_policy
+        if grading_policy is not None and not use_grading_profile:
+            raise ValueError("--grading-policy requires --use-grading-profile.")
         if default_scheme is not None and not default_scheme.strip():
             raise ValueError("--default-scheme must not be empty.")
         self.grading_profile_markdown: Optional[str] = None
@@ -464,6 +468,8 @@ class QuestionPaperExtractor:
             configuration["grading_profile_markdown_sha256"] = hashlib.sha256(
                 self.grading_profile_markdown.encode("utf-8")
             ).hexdigest()
+            if self.grading_policy is not None:
+                configuration["grading_policy_sha256"] = self._sha256_file(self.grading_policy)
             if self.grading_profile is None and self.output_format == "xml":
                 configuration["markdown_grading_contract_version"] = 2
         if self.grading_profile is not None:
@@ -674,6 +680,7 @@ class QuestionPaperExtractor:
                 default_scheme=self.default_scheme,
                 model_name=self.grading_profile_model,
                 force=self.force_grading_profile,
+                policy_path=self.grading_policy,
             )
             self.grading_profile_markdown = profile_path.read_text(encoding="utf-8")
         manifest = None

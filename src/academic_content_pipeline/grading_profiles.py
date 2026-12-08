@@ -14,6 +14,7 @@ from typing import Any
 from uuid import uuid4
 
 from .ai_communicators import SingleShotBackend
+from .grading_policy import discover_year_policy, load_policy, resolve_policy, validate_paper
 from .prompt_sections import prompt_fragment
 
 
@@ -47,7 +48,14 @@ def render_extraction_profile_prompt(profile_markdown: str) -> str:
             scheme_lines.append(line)
     if not any(line.startswith("### Scheme ") for line in scheme_lines):
         raise ValueError("Grading profile contains no scoped marking schemes.")
-    return "\n".join(["## Scoped marking schemes", *scheme_lines]).strip()
+    result = "\n".join(["## Scoped marking schemes", *scheme_lines]).strip()
+    if "- Origin: `policy`" in result or "- Origin: `paper-policy`" in result:
+        result += (
+            "\nFor policy-origin schemes, emit the source question number as "
+            "`source-question:NUMBER` and the source subject as `subject:NAME` "
+            "using lowercase kebab-case. Do not invent either tag."
+        )
+    return result
 
 
 def add_grading_profile_options(parser: argparse.ArgumentParser) -> None:
@@ -66,6 +74,10 @@ def add_grading_profile_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--default-scheme", default=DEFAULT_SCHEME,
         help="Fallback marking rule if the whole paper has no scheme (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--grading-policy", type=Path,
+        help="Reviewed YAML marking policy for this paper; requires --use-grading-profile.",
     )
 
 
@@ -274,10 +286,18 @@ def render_profile_markdown(
             f"- Questions: {', '.join(entry['question_ranges'])}",
             f"- Origin: `{entry['origin']}`",
             f"- Marking scheme: {entry['scheme'] if entry['scheme'] is not None else 'Unknown; review required.'}",
-            "- Evidence:",
         ])
+        if entry.get("defaultgrade") is not None:
+            lines.append(f"- Moodle defaultgrade: {entry['defaultgrade']:g}")
+        for conflict in entry.get("conflicts", []):
+            action = "grading unsupported" if entry["origin"] == "unknown" else "reviewed policy applied"
+            lines.append(f"- Review: {conflict}; {action}.")
+        lines.append("- Evidence:")
         if entry["evidence"] is None:
-            lines.append("  - Not present in OCR; default or review required.")
+            if entry["origin"] == "policy":
+                lines.append("  - Reviewed policy; not present in OCR.")
+            else:
+                lines.append("  - Not present in OCR; default or review required.")
         else:
             for excerpt in entry["evidence"]:
                 lines.extend(
@@ -294,6 +314,9 @@ def render_profile_metadata(
     ocr_sha256: str,
     model_name: str,
     default_scheme: str | None,
+    policy_path: Path | None = None,
+    policy_hash: str | None = None,
+    policy: dict[str, Any] | None = None,
 ) -> str:
     metadata = {
         "source_pdf_sha256": source_sha256,
@@ -303,8 +326,23 @@ def render_profile_metadata(
         "review_status": "unreviewed",
         "ai_response_json_repaired": profile["response_json_repaired"],
     }
-    if profile["scheme_status"] == "missing":
+    if profile["scheme_status"] == "missing" and policy is None:
         metadata["applied_default_scheme"] = default_scheme
+    if policy is not None:
+        metadata["grading_policy"] = {
+            "path": str(policy_path.resolve()),
+            "sha256": policy_hash,
+            "exam": policy["exam"],
+            "paper": policy["paper"],
+            "year": policy["year"],
+            "source": policy["source"],
+            "resolution": [
+                {"subject": item["subject"], "section": item["section"],
+                 "questions": item["question_ranges"], "origin": item["origin"],
+                 "field_sources": item["field_sources"], "conflicts": item["conflicts"]}
+                for item in profile["schemes"]
+            ],
+        }
     return json.dumps(metadata, indent=2, sort_keys=True) + "\n"
 
 
@@ -383,6 +421,7 @@ def create_profile(pdf: Path, source_root: Path, output_root: Path, default_sche
 def generate_profile(
     pdf: Path, paper_dir: Path, default_scheme: str | None,
     communicator: SingleShotBackend, force: bool = False,
+    policy_path: Path | None = None,
 ) -> Path:
     markdown_path = paper_dir / "markdown" / f"{pdf.stem}.md"
     response_path = paper_dir / "grading-response.txt"
@@ -400,7 +439,20 @@ def generate_profile(
         raise ValueError(f"OCR text is empty: {markdown_path}")
     source_hash = sha256(pdf)
     ocr_hash = sha256(markdown_path)
+    policy_hash = sha256(policy_path) if policy_path else None
+    policy = load_policy(policy_path) if policy_path else None
+    if policy_path is not None and sha256(policy_path) != policy_hash:
+        raise ValueError(f"Grading policy changed while being read: {policy_path}")
+    if policy is not None:
+        validate_paper(policy, markdown)
     instructions = prompt_fragment("shared/grading/runtime_fragments.md", "profile-analysis")
+    if policy is not None:
+        instructions += (
+            "\nFor simple scoring, format the scheme as comma-separated fields "
+            "`correct N, incorrect N, unanswered N`, omitting any unstated field. "
+            "Do not infer a sign or value, and cite the exact supporting text. "
+            "For conditional or special rules preserve the full rule instead."
+        )
     response = ""
     validation_error = None
     for attempt in range(PROFILE_RESPONSE_ATTEMPTS):
@@ -431,10 +483,13 @@ def generate_profile(
             purpose=f"identify scoped marking schemes for {pdf.name} (attempt {attempt + 1})",
         )
         response_path.write_text(response, encoding="utf-8")
-        if sha256(pdf) != source_hash or sha256(markdown_path) != ocr_hash:
+        if (sha256(pdf) != source_hash or sha256(markdown_path) != ocr_hash
+                or (policy_path is not None and sha256(policy_path) != policy_hash)):
             raise ValueError(f"{pdf}: Source PDF or OCR text changed during the AI request. Raw response saved to {response_path}; any previous profile is unchanged.")
         try:
-            profile = build_profile(response, default_scheme, markdown)
+            profile = build_profile(response, default_scheme or ("policy" if policy else None), markdown)
+            if policy is not None:
+                profile = resolve_policy(profile, policy)
         except ValueError as exc:
             validation_error = exc
             if attempt == PROFILE_RESPONSE_ATTEMPTS - 1:
@@ -447,6 +502,17 @@ def generate_profile(
     unknown_count = sum(entry["origin"] == "unknown" for entry in profile["schemes"])
     if unknown_count:
         print(f"Warning: {pdf.name} has {unknown_count} scope(s) with unknown marking rules; review the profile.", file=sys.stderr, flush=True)
+    conflict_count = sum(
+        bool(entry.get("conflicts")) and entry["origin"] != "unknown"
+        for entry in profile["schemes"]
+    )
+    if conflict_count:
+        print(
+            f"Warning: {pdf.name} has {conflict_count} scope(s) where paper marks differ "
+            "from or cannot be verified against the reviewed policy; policy marks applied, "
+            "review required.",
+            file=sys.stderr, flush=True,
+        )
     profile_markdown = render_profile_markdown(profile)
     metadata_path = _profile_metadata_path(profile_path)
     _write_text_atomically(profile_path, profile_markdown)
@@ -458,6 +524,9 @@ def generate_profile(
             ocr_sha256=ocr_hash,
             model_name=communicator.model_name,
             default_scheme=default_scheme,
+            policy_path=policy_path,
+            policy_hash=policy_hash,
+            policy=policy,
         ),
     )
     return profile_path
@@ -466,6 +535,7 @@ def generate_profile(
 def ensure_profile(
     pdf: Path, paper_dir: Path, *, default_scheme: str | None = DEFAULT_SCHEME,
     model_name: str = DEFAULT_GRADING_PROFILE_MODEL, force: bool = False,
+    policy_path: Path | None = None,
 ) -> Path:
     profile_path = paper_dir / "grading-profile.md"
     markdown_path = paper_dir / "markdown" / f"{pdf.stem}.md"
@@ -508,6 +578,13 @@ def ensure_profile(
             )
         for key, value in legacy_metadata.items():
             metadata.setdefault(key, value)
+        cached_policy = metadata.get("grading_policy")
+        if policy_path is not None:
+            load_policy(policy_path)
+            if not isinstance(cached_policy, dict) or cached_policy.get("sha256") != sha256(policy_path):
+                raise ValueError(f"Stale grading policy for {profile_path}; regenerate the profile.")
+        elif cached_policy is not None:
+            raise ValueError(f"Grading profile {profile_path} requires its original policy or regeneration.")
         if not metadata_path.exists() or legacy_metadata:
             _write_text_atomically(
                 metadata_path,
@@ -525,7 +602,7 @@ def ensure_profile(
         if communicator.client is None:
             raise RuntimeError("GEMINI_API_KEY must be set to create grading profiles.")
         profile_path = generate_profile(
-            pdf, paper_dir, default_scheme, communicator, force=True,
+            pdf, paper_dir, default_scheme, communicator, force=True, policy_path=policy_path,
         )
     finally:
         communicator.close()
@@ -543,6 +620,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--model-name", default=DEFAULT_GRADING_PROFILE_MODEL, help="Gemini model name.")
     parser.add_argument("--force", action="store_true", help="Overwrite existing grading outputs.")
+    policy_options = parser.add_mutually_exclusive_group()
+    policy_options.add_argument("--grading-policy", type=Path, help="Reviewed YAML marking policy.")
+    policy_options.add_argument(
+        "--discover-grading-policy", action="store_true",
+        help="Discover grading-policy.yaml in each paper's year directory.",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Print planned profile outputs without generating them.")
     args = parser.parse_args(argv)
     default_scheme = args.default_scheme.strip() if args.default_scheme is not None else None
@@ -563,15 +646,19 @@ def main(argv: list[str] | None = None) -> int:
         for pdf in pdfs:
             paper_dir = output_root / pdf.relative_to(source_root).parent / pdf.stem
             print(f"  - {pdf} -> {paper_dir / 'grading-profile.md'}")
+            if args.discover_grading_policy:
+                print(f"    grading policy: {discover_year_policy(pdf, source_root) or 'none'}")
         return 0
 
     failures = 0
     for pdf in pdfs:
         paper_dir = output_root / pdf.relative_to(source_root).parent / pdf.stem
         try:
+            policy_path = (discover_year_policy(pdf, source_root)
+                           if args.discover_grading_policy else args.grading_policy)
             ensure_profile(
                 pdf, paper_dir, default_scheme=default_scheme,
-                model_name=args.model_name, force=args.force,
+                model_name=args.model_name, force=args.force, policy_path=policy_path,
             )
         except (ValueError, OSError, RuntimeError) as exc:
             failures += 1

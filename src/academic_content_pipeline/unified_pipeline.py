@@ -709,6 +709,8 @@ def main():
         if args.generate_pdf:
             parser.error("--fix-existing-html cannot be combined with --generate-pdf; re-render PDF separately.")
     if task == "extract":
+        if args.grading_policy and not args.use_grading_profile:
+            parser.error("--grading-policy requires --use-grading-profile.")
         if args.force_grading_profile and not args.use_grading_profile:
             parser.error("--force-grading-profile requires --use-grading-profile.")
         if args.force_grading_profile and (args.resume or args.replace_pages):
@@ -1090,6 +1092,7 @@ def main():
                 grading_profile_model=args.grading_profile_model,
                 force_grading_profile=args.force_grading_profile,
                 default_scheme=args.default_scheme,
+                grading_policy=args.grading_policy,
             )
             if args.input_file:
                 extractor.process_file(args.input_file, args.output_dir)

@@ -96,6 +96,11 @@ four-option +4/+3/+2/+1 rule; proportional partial credit requires review.
 Bonus scoring must explicitly include blank responses. For multiple-choice identify all proposed
 correct choices with positive fractions totaling 100; for numerical answers
 provide fraction 100 and explicit tolerances. Preserve original option order.
+Set <defaultgrade> to the matching scoped Moodle defaultgrade when provided;
+it is derived from the resolved correct-answer marks and overrides generic XML
+template values such as 1.0000000. Otherwise, when the rule is fully supported,
+set <defaultgrade> to the same correct-answer marks as grading-correct.
+Never copy a generic template grade that contradicts the applicable scheme.
 The program, not AI, sets the final Moodle question type and grading fields.
 Use grading:unsupported instead of a policy if the rule, scope, answer, exception,
 or response format is unclear or cannot be represented exactly. Never infer a

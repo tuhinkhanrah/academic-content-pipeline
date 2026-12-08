@@ -13,6 +13,207 @@ from academic_content_pipeline import grading_profiles as runner
 
 
 class GradingProfileTests(unittest.TestCase):
+    def test_discover_year_policy_is_bounded_and_rejects_ambiguous_years(self):
+        from academic_content_pipeline.grading_policy import discover_year_policy
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "vault"
+            year = root / "jee-main" / "2026"
+            paper = year / "shift" / "paper.pdf"
+            paper.parent.mkdir(parents=True)
+            paper.write_bytes(b"pdf")
+            self.assertIsNone(discover_year_policy(paper, root))
+            policy = year / "grading-policy.yaml"
+            policy.write_text("draft", encoding="utf-8")
+            self.assertEqual(discover_year_policy(paper, root), policy)
+            self.assertIsNone(discover_year_policy(paper, paper.parent))
+            with self.assertRaisesRegex(ValueError, "outside"):
+                discover_year_policy(paper, root / "other")
+            nested = year / "2025" / "paper.pdf"
+            nested.parent.mkdir()
+            nested.write_bytes(b"pdf")
+            with self.assertRaisesRegex(ValueError, "Ambiguous"):
+                discover_year_policy(nested, root)
+            policy.unlink()
+            policy.symlink_to(root / "outside.yaml")
+            with self.assertRaisesRegex(ValueError, "symbolic link"):
+                discover_year_policy(paper, root)
+
+    def test_standalone_discovers_policy_per_year(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, output = root / "source", root / "output"
+            output.mkdir()
+            for year in ("2025", "2026"):
+                paper_dir = source / year / "shift"
+                paper_dir.mkdir(parents=True)
+                (paper_dir / "paper.pdf").write_bytes(b"pdf")
+            policy = source / "2026" / "grading-policy.yaml"
+            policy.write_text("draft", encoding="utf-8")
+            stdout = StringIO()
+            with redirect_stdout(stdout):
+                self.assertEqual(runner.main([
+                    "--source-root", str(source), "--ocr-root", str(output),
+                    "--discover-grading-policy", "--dry-run",
+                ]), 0)
+            self.assertIn(f"grading policy: {policy}", stdout.getvalue())
+            self.assertIn("grading policy: none", stdout.getvalue())
+
+    def test_policy_flags_conflicts_and_unsigned_wrong_marks(self):
+        from academic_content_pipeline.grading_policy import resolve_policy
+
+        policy = {"sections": [
+            {"subject": "Math", "section": "A", "questions": "1-2",
+             "scoring": {"correct": 4, "incorrect": -1, "unanswered": 0}},
+            {"subject": "Math", "section": "B", "questions": "3-4",
+             "scoring": {"correct": 4, "incorrect": -1, "unanswered": 0}},
+        ]}
+        profile = {"scheme_status": "found", "schemes": [
+            {"subject": "All", "section": "All", "question_ranges": ["1-4"],
+             "scheme": "correct 4, incorrect -1",
+             "evidence": ["correct 4, incorrect -1"]},
+            {"subject": "Math", "section": "B", "question_ranges": ["4"],
+             "scheme": "correct 5", "evidence": ["correct 5"]},
+        ]}
+        resolved = resolve_policy(profile, policy)["schemes"]
+        self.assertEqual([entry["question_ranges"] for entry in resolved], [["1-2"], ["3"], ["4"]])
+        self.assertEqual([entry["origin"] for entry in resolved], ["policy", "policy", "policy"])
+        self.assertIn("correct +4", resolved[2]["scheme"])
+        self.assertIn("conflicts", resolved[2]["conflicts"][0])
+        self.assertEqual(resolved[0]["field_sources"]["correct"], ["policy", "paper"])
+        self.assertEqual(resolved[0]["field_sources"]["unanswered"], ["policy"])
+        profile["schemes"][0]["evidence"] = ["correct 4, Wrong Marks : 1"]
+        ambiguous = resolve_policy(profile, policy)["schemes"]
+        self.assertTrue(all(entry["origin"] == "policy" and entry["conflicts"] for entry in ambiguous))
+        profile["schemes"][0]["scheme"] = "partial credit for any correct option"
+        self.assertTrue(all(entry["origin"] == "unknown"
+                            for entry in resolve_policy(profile, policy)["schemes"]))
+
+    def test_complete_matching_ai_rule_retains_paper_provenance(self):
+        from academic_content_pipeline.grading_policy import resolve_policy
+
+        policy = {"sections": [{"subject": "Math", "section": "A", "questions": "1-2",
+                                "scoring": {"correct": 4, "incorrect": -1, "unanswered": 0}}]}
+        profile = {"scheme_status": "found", "schemes": [
+            {"subject": "All", "section": "All", "question_ranges": ["1-2"],
+             "scheme": "correct 4, incorrect -1, unanswered 0",
+             "evidence": ["correct 4, incorrect -1, unanswered 0"]},
+        ]}
+        resolved = resolve_policy(profile, policy)["schemes"]
+        self.assertEqual([entry["origin"] for entry in resolved], ["paper-policy"])
+        self.assertEqual(resolved[0]["question_ranges"], ["1-2"])
+        prompt = runner.render_extraction_profile_prompt(runner.render_profile_markdown(
+            {**profile, "schemes": resolved}
+        ))
+        self.assertIn("- Moodle defaultgrade: 4", prompt)
+        self.assertTrue(all(entry["field_sources"]["unanswered"] == ["policy", "paper"] for entry in resolved))
+
+    def test_grouping_preserves_provenance_and_question_exceptions(self):
+        from academic_content_pipeline.grading_policy import resolve_policy
+
+        policy = {"sections": [{"subject": "Math", "section": "A", "questions": "1-5",
+                                "scoring": {"correct": 4, "incorrect": -1, "unanswered": 0}}]}
+        profile = {"scheme_status": "found", "schemes": [
+            {"subject": "Math", "section": "A", "question_ranges": ["1-2"],
+             "scheme": "correct 4, incorrect -1, unanswered 0",
+             "evidence": ["correct 4, incorrect -1, unanswered 0"]},
+            {"subject": "Math", "section": "A", "question_ranges": ["4"],
+             "scheme": "bonus for all candidates", "evidence": ["bonus for all candidates"]},
+        ]}
+        resolved = resolve_policy(profile, policy)["schemes"]
+        self.assertEqual([entry["question_ranges"] for entry in resolved],
+                         [["1-2"], ["3"], ["4"], ["5"]])
+        self.assertEqual([entry["origin"] for entry in resolved],
+                         ["paper-policy", "policy", "unknown", "policy"])
+        self.assertIsNone(resolved[2]["defaultgrade"])
+
+    def test_conflicting_ai_marks_use_policy_and_record_warning(self):
+        import yaml
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pdf = root / "paper.pdf"
+            pdf.write_bytes(b"pdf")
+            work = root / "paper"
+            (work / "markdown").mkdir(parents=True)
+            (work / "markdown" / "paper.md").write_text(
+                "B Tech\nCreation Date : 2026-04-08\n"
+                "# Math A\nQuestion Number : 1\ncorrect 5\n", encoding="utf-8",
+            )
+            policy_path = root / "policy.yaml"
+            policy_path.write_text(yaml.safe_dump({
+                "schema-version": 1, "exam": "jee-main", "paper": "b-tech", "year": 2026,
+                "reviewed": True, "identity": "B Tech",
+                "source": {"title": "Bulletin", "url": "https://example.org/bulletin"},
+                "sections": [{"subject": "Math", "section": "A", "heading": "Math A",
+                              "questions": "1", "scoring": {"correct": 4, "incorrect": -1, "unanswered": 0}}],
+            }), encoding="utf-8")
+            backend = Mock(client=object(), model_name="test")
+            backend.generate.return_value = json.dumps({
+                "scheme_status": "found", "schemes": [
+                    {"subject": "Math", "section": "A", "question_ranges": ["1"],
+                     "scheme": "correct 5", "evidence": ["correct 5"]},
+                ],
+            })
+            stderr = StringIO()
+            with patch.object(runner, "SingleShotBackend", return_value=backend), redirect_stderr(stderr):
+                result = runner.ensure_profile(pdf, work, policy_path=policy_path)
+            self.assertIn("correct +4, incorrect -1, unanswered 0", result.read_text())
+            self.assertIn("reviewed policy applied", result.read_text())
+            self.assertIn("review required", stderr.getvalue())
+            metadata = json.loads((work / "grading-profile.meta.json").read_text())
+            self.assertTrue(metadata["grading_policy"]["resolution"][0]["conflicts"])
+
+    def test_reviewed_policy_is_scoped_and_invalidates_cached_profile(self):
+        import yaml
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pdf = root / "paper.pdf"
+            pdf.write_bytes(b"pdf")
+            work = root / "paper"
+            (work / "markdown").mkdir(parents=True)
+            (work / "markdown" / "paper.md").write_text(
+                "B Tech\nCreation Date : 2026-04-08\n"
+                "# Mathematics Section A\nQuestion Number : 1\nQuestion Number : 2\n",
+                encoding="utf-8",
+            )
+            policy_path = root / "policy.yaml"
+            policy = {
+                "schema-version": 1, "exam": "jee-main", "paper": "b-tech",
+                "year": 2026, "reviewed": True, "identity": "B Tech",
+                "source": {"title": "Bulletin", "url": "https://example.org/bulletin"},
+                "sections": [{
+                    "subject": "Mathematics", "section": "A", "heading": "Mathematics Section A",
+                    "questions": "1-2", "scoring": {"correct": 4, "incorrect": -1, "unanswered": 0},
+                }],
+            }
+            policy_path.write_text(yaml.safe_dump(policy), encoding="utf-8")
+            backend = Mock(client=object(), model_name="test")
+            backend.generate.return_value = '{"scheme_status":"missing","schemes":[]}'
+            with patch.object(runner, "SingleShotBackend", return_value=backend):
+                result = runner.ensure_profile(pdf, work, policy_path=policy_path)
+                self.assertIn("correct +4, incorrect -1, unanswered 0", result.read_text())
+                self.assertIn("Origin: `policy`", result.read_text())
+                self.assertIn("- Moodle defaultgrade: 4", result.read_text())
+                runner.ensure_profile(pdf, work, policy_path=policy_path)
+                with self.assertRaisesRegex(ValueError, "requires its original policy"):
+                    runner.ensure_profile(pdf, work)
+                policy["sections"][0]["scoring"]["correct"] = 5
+                policy_path.write_text(yaml.safe_dump(policy), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "Stale grading policy"):
+                    runner.ensure_profile(pdf, work, policy_path=policy_path)
+                policy["reviewed"] = False
+                policy_path.write_text(yaml.safe_dump(policy), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "reviewed"):
+                    runner.ensure_profile(pdf, work, policy_path=policy_path, force=True)
+                policy["reviewed"] = True
+                policy["year"] = 2025
+                policy_path.write_text(yaml.safe_dump(policy), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "year"):
+                    runner.ensure_profile(pdf, work, policy_path=policy_path, force=True)
+                self.assertEqual(backend.generate.call_count, 1)
+
     def test_dry_run_lists_profile_outputs_without_generating_them(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

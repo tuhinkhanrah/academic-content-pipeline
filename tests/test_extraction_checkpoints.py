@@ -82,6 +82,21 @@ class FakeCommunicator:
 
 
 class ExtractionCheckpointTests(unittest.TestCase):
+    def test_checkpoint_tracks_policy_even_when_profile_text_is_unchanged(self):
+        with tempfile.TemporaryDirectory() as directory:
+            policy = Path(directory) / "policy.yaml"
+            policy.write_text("first", encoding="utf-8")
+            extractor = QuestionPaperExtractor(
+                communicator=FakeCommunicator(), ocr_engine=FakeOCR(),
+                use_grading_profile=True, grading_policy=policy,
+            )
+            extractor.grading_profile_markdown = "same profile"
+            old = extractor._checkpoint_configuration()
+            policy.write_text("second", encoding="utf-8")
+            self.assertFalse(extractor._checkpoint_configuration_matches(
+                old, extractor._checkpoint_configuration()
+            ))
+
     def test_checkpoint_rule_identity_uses_content_not_filename(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

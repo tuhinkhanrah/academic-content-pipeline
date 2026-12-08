@@ -244,12 +244,14 @@ def _markdown_schemes(markdown: str) -> dict[int, dict[str, str]]:
     result: dict[int, dict[str, str]] = {}
     number = None
     for line in markdown.splitlines():
-        match = re.match(r"^### Scheme ([1-9][0-9]*): ", line)
+        match = re.match(r"^### Scheme ([1-9][0-9]*): (.+?) — (.+)$", line)
         if match:
             number = int(match.group(1))
             if number in result:
                 raise ValueError(f"Duplicate Markdown grading scheme {number}.")
-            result[number] = {}
+            result[number] = {"subject": match.group(2)}
+        elif number is not None and line.startswith("- Questions: "):
+            result[number]["questions"] = line.removeprefix("- Questions: ").strip()
         elif number is not None and line.startswith("- Origin: "):
             if "origin" in result[number]:
                 raise ValueError(f"Duplicate origin for Markdown grading scheme {number}.")
@@ -259,7 +261,7 @@ def _markdown_schemes(markdown: str) -> dict[int, dict[str, str]]:
                 raise ValueError(f"Duplicate rule for Markdown grading scheme {number}.")
             result[number]["scheme"] = line.removeprefix("- Marking scheme: ").strip()
     if not result or any(
-        entry.get("origin") not in {"paper", "default", "unknown"} or not entry.get("scheme")
+        entry.get("origin") not in {"paper", "paper-policy", "policy", "default", "unknown"} or not entry.get("scheme")
         for entry in result.values()
     ):
         raise ValueError("Markdown grading profile has missing or invalid scheme origins.")
@@ -365,12 +367,41 @@ def apply_markdown_grading(nodes: list[str], markdown: str) -> list[str]:
         else:
             number = int(policies[0].removeprefix("grading-policy:policy-"))
             scheme = schemes.get(number)
-            if not scheme or scheme["origin"] != "paper":
+            if not scheme or scheme["origin"] not in {"paper", "paper-policy", "policy"}:
                 reason = "unknown, unsupported, or unsourced policy"
             else:
                 try:
+                    if scheme["origin"] in {"paper-policy", "policy"}:
+                        numbers = [tag.removeprefix("source-question:") for tag in tags
+                                   if tag.startswith("source-question:")]
+                        subjects = [tag.removeprefix("subject:") for tag in tags
+                                    if tag.startswith("subject:")]
+                        expected_subject = re.sub(r"\s+", "-", scheme["subject"].strip().casefold())
+                        ranges = scheme.get("questions", "").split(", ")
+                        in_scope = False
+                        for question_range in ranges:
+                            match = re.fullmatch(r"([1-9]\d*)(?:-([1-9]\d*))?", question_range)
+                            if not match or int(match.group(2) or match.group(1)) < int(match.group(1)):
+                                raise ValueError("Invalid reviewed policy question range.")
+                            if (len(numbers) == 1 and re.fullmatch(r"[1-9]\d*", numbers[0])
+                                    and int(match.group(1)) <= int(numbers[0]) <= int(match.group(2) or match.group(1))):
+                                in_scope = True
+                        if not in_scope or subjects != [expected_subject]:
+                            raise ValueError("Source question or subject does not match the policy scope.")
                     scoring = _markdown_scoring(tags)
                     proposals.setdefault(number, []).append(scoring)
+                    if scheme["origin"] in {"paper-policy", "policy"}:
+                        match = re.fullmatch(
+                            r"Single-choice options or numerical: correct ([+-]?\d+(?:\.\d+)?), "
+                            r"incorrect ([+-]?\d+(?:\.\d+)?), unanswered ([+-]?\d+(?:\.\d+)?)\.",
+                            scheme["scheme"],
+                        )
+                        if not match or scoring["mode"] not in {"single-choice", "numerical"}:
+                            raise ValueError("Unsupported reviewed policy format or question type.")
+                        if any(scoring[field] != float(value) for field, value in zip(
+                            ("correct", "incorrect", "unanswered"), match.groups()
+                        )):
+                            raise ValueError("Proposed marks do not match the reviewed policy.")
                     _check_markdown_scoring(scoring, scheme["scheme"])
                     if scoring["mode"] == "conditional-multiple-choice" and len(question.findall("answer")) != 4:
                         raise ValueError("The recognized conditional rule requires four options.")

@@ -31,9 +31,6 @@ Construct the question name dynamically using **ONLY** the available metadata to
   - year
   - shift
   - date
-  - booklet
-  - code
-  - slot
   - lang
   - subject
   - section
@@ -43,9 +40,7 @@ Construct the question name dynamically using **ONLY** the available metadata to
   - typology
   - category
   - difficulty
-  - calculation
   - media
-  - multiconcept
   - grading-policy
   - grading-mode
   - grading-correct
@@ -70,7 +65,7 @@ Construct the question name dynamically using **ONLY** the available metadata to
   Keep the colon separating the key from the value. A single word or number is
   valid, e.g. `subject:physics`, `year:2026`, or `lang:en`.
 - **FORBIDDEN:** NEVER output raw values like `jee-main` or `mathematics`. You MUST output `standard:jee-main` and `subject:mathematics`.
-- **FORBIDDEN:** NEVER emit placeholder values such as `none`, `n/a`, `unknown`, `not-available`, or `calculation:none`.
+- **FORBIDDEN:** NEVER emit placeholder values such as `none`, `n/a`, `unknown`, or `not-available`.
 - **HARD RULE:** If a tag is not explicitly available or inferable from the source, omit that entire tag. Do not invent a value, do not substitute `none`, and do not emit a tag with a placeholder.
 - Tag text format: `<tag><text>key:value</text></tag>`
 - Do not emit duplicate keys, except for the required separate language tags.
@@ -96,9 +91,7 @@ Construct the question name dynamically using **ONLY** the available metadata to
   Follow the Moodle XML extraction rules for review and placeholders.
 - Enum normalization:
   - difficulty: `easy` | `medium` | `hard`
-  - calculation: `light` | `moderate` | `heavy`
   - media: `text` | `diagram` | `graph` | `table` | `circuit` | `equation`
-  - multiconcept: `true` | `false`
 
 ## Question Type Tag (`typology`)
 
@@ -133,7 +126,7 @@ this order: multi-response; native matching; numerical entry; match/list MCQ;
 assertion-reason; statement-based; sequencing; visual interpretation;
 calculation; conceptual. A diagram or calculation can occur in another type:
 do not override an assigned primary type merely because it has those features.
-Use `media` or `calculation` for those additional characteristics when known.
+Use `media` for additional visual characteristics when known.
 Multiple accepted answers to a **single-choice** question do not make it
 multi-response. Moodle's `<question type="...">` identifies the answer format
 and is separate from the `typology` tag.

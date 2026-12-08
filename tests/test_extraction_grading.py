@@ -275,6 +275,47 @@ class ExtractionGradingTests(unittest.TestCase):
         self.assertEqual([q.get("type") for q in result], ["bsnegativenum", "bsbonusnum"])
         self.assertTrue(all(q.findtext("tags/tag[last()]/text") == "review:required" for q in result))
 
+    def test_reviewed_policy_checks_question_scope(self):
+        markdown = (
+            "## Scoped marking schemes\n"
+            "### Scheme 1: Mathematics — A\n- Questions: 1\n- Origin: `policy`\n"
+            "- Marking scheme: Single-choice options or numerical: correct +4, incorrect -1, unanswered 0.\n"
+        )
+        def node(number):
+            tags = ["subject:mathematics", f"source-question:{number}", "grading-policy:policy-1",
+                    "grading-mode:single-choice", "grading-correct:4", "grading-incorrect:-1",
+                    "grading-unanswered:0"]
+            return ('<question type="multichoice"><single>true</single>'
+                    '<answer fraction="100"><text>A</text></answer>'
+                    '<answer fraction="0"><text>B</text></answer><tags>'
+                    + "".join(f"<tag><text>{tag}</text></tag>" for tag in tags)
+                    + '</tags></question>')
+        good = ET.fromstring(apply_markdown_grading([node(1)], markdown)[0])
+        self.assertEqual(good.findtext("defaultgrade"), "4.0000000")
+        paper_matched = markdown.replace("Origin: `policy`", "Origin: `paper-policy`")
+        good = ET.fromstring(apply_markdown_grading([node(1)], paper_matched)[0])
+        self.assertEqual(good.findtext("defaultgrade"), "4.0000000")
+        bad = ET.fromstring(apply_markdown_grading([node(2)], paper_matched)[0])
+        self.assertIn("grading:unsupported", [tag.text for tag in bad.findall("tags/tag/text")])
+        bad = ET.fromstring(apply_markdown_grading([node(2)], markdown)[0])
+        self.assertIn("grading:unsupported", [tag.text for tag in bad.findall("tags/tag/text")])
+        wrong_marks = node(1).replace("grading-incorrect:-1", "grading-incorrect:0")
+        bad = ET.fromstring(apply_markdown_grading([wrong_marks], markdown)[0])
+        self.assertIn("grading:unsupported", [tag.text for tag in bad.findall("tags/tag/text")])
+        for origin in ("policy", "paper-policy"):
+            grouped = markdown.replace("Questions: 1\n", "Questions: 1-3, 5\n").replace(
+                "Origin: `policy`", f"Origin: `{origin}`"
+            )
+            for number in (1, 2, 3, 5):
+                good = ET.fromstring(apply_markdown_grading([node(number)], grouped)[0])
+                self.assertEqual(good.findtext("defaultgrade"), "4.0000000")
+            for number in (0, 4, 6, "1-3"):
+                bad = ET.fromstring(apply_markdown_grading([node(number)], grouped)[0])
+                self.assertIn("grading:unsupported", [tag.text for tag in bad.findall("tags/tag/text")])
+            wrong_subject = node(2).replace("subject:mathematics", "subject:physics")
+            bad = ET.fromstring(apply_markdown_grading([wrong_subject], grouped)[0])
+            self.assertIn("grading:unsupported", [tag.text for tag in bad.findall("tags/tag/text")])
+
     def test_markdown_policy_routes_and_marks_unsupported_cases(self):
         markdown = (
             "# Profile\n## Scoped marking schemes\n"

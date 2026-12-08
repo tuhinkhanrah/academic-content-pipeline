@@ -37,6 +37,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from academic_content_pipeline.grading_profiles import (
     DEFAULT_GRADING_PROFILE_MODEL, DEFAULT_SCHEME, add_grading_profile_options,
 )
+from academic_content_pipeline.grading_policy import discover_year_policy
 
 
 def normalize_standard(value: str) -> str:
@@ -234,6 +235,7 @@ def command_for_pdf(
     grading_profile_model: str = DEFAULT_GRADING_PROFILE_MODEL,
     force_grading_profile: bool = False,
     default_scheme: str | None = DEFAULT_SCHEME,
+    grading_policy: Path | None = None,
 ) -> List[str]:
     output_dir = build_output_dir(source_root, pdf_path, output_root)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -275,6 +277,8 @@ def command_for_pdf(
         cmd.extend(["--use-grading-profile", "--grading-profile-model", grading_profile_model])
         if default_scheme is not None:
             cmd.extend(["--default-scheme", default_scheme])
+        if grading_policy is not None:
+            cmd.extend(["--grading-policy", str(grading_policy)])
         if force_grading_profile:
             cmd.append("--force-grading-profile")
     if resume:
@@ -307,6 +311,10 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument("--source-root", type=Path, required=True, help="Root directory containing PDFs.")
     parser.add_argument("--subtree", type=Path, help="Only process this directory relative to --source-root.")
     parser.add_argument("--selection-manifest", type=Path, help="Reviewed YAML list of PDFs to extract.")
+    parser.add_argument(
+        "--discover-grading-policy", action="store_true",
+        help="Discover grading-policy.yaml in each paper's year directory.",
+    )
     parser.add_argument("--top-category", help="Top-level Moodle question bank category.")
     parser.add_argument("--output-root", type=Path, required=True, help="Root directory where mirrored XML outputs are written.")
     parser.add_argument("--mode", choices=["context", "agent", "remote", "batch", "sequential"], default="context", help="Pipeline communication mode.")
@@ -344,6 +352,12 @@ def main(argv: List[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.force_grading_profile and not args.use_grading_profile:
         parser.error("--force-grading-profile requires --use-grading-profile.")
+    if args.grading_policy and not args.use_grading_profile:
+        parser.error("--grading-policy requires --use-grading-profile.")
+    if args.discover_grading_policy and not args.use_grading_profile:
+        parser.error("--discover-grading-policy requires --use-grading-profile.")
+    if args.discover_grading_policy and args.grading_policy:
+        parser.error("--discover-grading-policy cannot be combined with --grading-policy.")
     if args.force_grading_profile and (args.resume or args.replace_pages):
         parser.error("--force-grading-profile cannot be combined with --resume or --replace-pages.")
     if args.default_scheme is not None and not args.default_scheme.strip():
@@ -374,6 +388,13 @@ def main(argv: List[str] | None = None) -> int:
         pdfs = (
             selected_pdfs(args.selection_manifest, source_root, scan_root)
             if args.selection_manifest else list(iter_pdfs(scan_root))
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+    try:
+        discovered_policies = (
+            {pdf: discover_year_policy(pdf, source_root) for pdf in pdfs}
+            if args.discover_grading_policy else {}
         )
     except ValueError as exc:
         parser.error(str(exc))
@@ -451,6 +472,7 @@ def main(argv: List[str] | None = None) -> int:
             grading_profile_model=args.grading_profile_model,
             force_grading_profile=args.force_grading_profile,
             default_scheme=args.default_scheme,
+            grading_policy=discovered_policies.get(pdf_path) if args.discover_grading_policy else args.grading_policy,
         )
         if args.dry_run:
             print(" ".join(cmd))
