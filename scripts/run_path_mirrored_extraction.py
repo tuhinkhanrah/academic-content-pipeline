@@ -20,6 +20,7 @@ The inferred metadata may look like:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import re
 import subprocess
@@ -27,6 +28,8 @@ import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Iterable, List
+
+import yaml
 
 from mirrored_path_utils import rebuild_mirrored_combined_xml, resolve_subtree
 
@@ -158,6 +161,52 @@ def iter_pdfs(source_root: Path) -> Iterable[Path]:
         yield pdf
 
 
+def selected_pdfs(manifest_path: Path, source_root: Path, scan_root: Path) -> List[Path]:
+    """Validate a reviewed selection before creating output or starting extraction."""
+    manifest_path = manifest_path.expanduser().resolve()
+    try:
+        manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, yaml.YAMLError) as exc:
+        raise ValueError(f"Cannot read selection manifest {manifest_path}: {exc}") from exc
+    if (
+        not isinstance(manifest, dict)
+        or type(manifest.get("schema-version")) is not int
+        or manifest["schema-version"] != 1
+    ):
+        raise ValueError("Selection manifest must have schema-version: 1.")
+    if manifest.get("reviewed") is not True:
+        raise ValueError("Selection manifest must be reviewed before use (reviewed: true).")
+    entries = manifest.get("papers")
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("Selection manifest must contain a non-empty papers list.")
+    selected = []
+    seen = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError("Each selected paper must be a mapping.")
+        name, digest = entry.get("path"), entry.get("sha256")
+        if not isinstance(name, str) or not name or Path(name).is_absolute():
+            raise ValueError(f"Selected PDF path must be relative to the manifest: {name!r}")
+        if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+            raise ValueError(f"Selected PDF has an invalid SHA-256: {name}")
+        pdf = (manifest_path.parent / name).resolve()
+        if not pdf.is_relative_to(source_root) or not pdf.is_relative_to(scan_root):
+            raise ValueError(f"Selected PDF is outside the source root or subtree: {name}")
+        if pdf.suffix.casefold() != ".pdf" or not pdf.is_file():
+            raise ValueError(f"Selected PDF does not exist: {name}")
+        if pdf in seen:
+            raise ValueError(f"Duplicate selected PDF: {name}")
+        seen.add(pdf)
+        actual = hashlib.sha256()
+        with pdf.open("rb") as handle:
+            for block in iter(lambda: handle.read(1024 * 1024), b""):
+                actual.update(block)
+        if actual.hexdigest() != digest:
+            raise ValueError(f"Selected PDF SHA-256 differs: {name}")
+        selected.append(pdf)
+    return selected
+
+
 def build_output_dir(source_root: Path, pdf_path: Path, output_root: Path) -> Path:
     rel = pdf_path.relative_to(source_root)
     return output_root / rel.parent
@@ -257,6 +306,7 @@ def main(argv: List[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Mirror a PDF vault and infer metadata from source paths.")
     parser.add_argument("--source-root", type=Path, required=True, help="Root directory containing PDFs.")
     parser.add_argument("--subtree", type=Path, help="Only process this directory relative to --source-root.")
+    parser.add_argument("--selection-manifest", type=Path, help="Reviewed YAML list of PDFs to extract.")
     parser.add_argument("--top-category", help="Top-level Moodle question bank category.")
     parser.add_argument("--output-root", type=Path, required=True, help="Root directory where mirrored XML outputs are written.")
     parser.add_argument("--mode", choices=["context", "agent", "remote", "batch", "sequential"], default="context", help="Pipeline communication mode.")
@@ -320,6 +370,25 @@ def main(argv: List[str] | None = None) -> int:
         scan_root = resolve_subtree(source_root, args.subtree)
     except ValueError as exc:
         parser.error(str(exc))
+    try:
+        pdfs = (
+            selected_pdfs(args.selection_manifest, source_root, scan_root)
+            if args.selection_manifest else list(iter_pdfs(scan_root))
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.selection_manifest:
+        output_paths = [
+            generated_output_path(
+                build_output_dir(source_root, pdf, output_root),
+                pdf.stem,
+                infer_metadata_from_path(pdf, source_root)[0],
+                args.languages,
+            )
+            for pdf in pdfs
+        ]
+        if len(set(output_paths)) != len(output_paths):
+            parser.error("Selected PDFs map to the same output XML.")
     combined_output_root = (
         output_root / scan_root.relative_to(source_root)
         if args.subtree is not None
@@ -333,7 +402,7 @@ def main(argv: List[str] | None = None) -> int:
     skipped_files = []
     pending_jobs = []
 
-    for pdf_path in iter_pdfs(scan_root):
+    for pdf_path in pdfs:
         rel = pdf_path.relative_to(source_root)
         output_dir = build_output_dir(source_root, pdf_path, output_root)
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -420,7 +489,7 @@ def main(argv: List[str] | None = None) -> int:
                     print(f"  - Input: {input_pdf}")
                     print(f"    Output: {output_xml}")
         if args.rebuild_combined_xml:
-            rebuild_mirrored_combined_xml(combined_output_root)
+            rebuild_selected_or_all(args, pdfs, source_root, output_root, combined_output_root)
         return 0
 
     with ThreadPoolExecutor(max_workers=args.parallel_workers) as executor:
@@ -452,8 +521,26 @@ def main(argv: List[str] | None = None) -> int:
                 print(f"  - Input: {input_pdf}")
                 print(f"    Output: {output_xml}")
     if args.rebuild_combined_xml:
-        rebuild_mirrored_combined_xml(combined_output_root)
+        rebuild_selected_or_all(args, pdfs, source_root, output_root, combined_output_root)
     return 0
+
+
+def rebuild_selected_or_all(args, pdfs: List[Path], source_root: Path, output_root: Path, combined_root: Path) -> None:
+    if not args.selection_manifest:
+        rebuild_mirrored_combined_xml(combined_root)
+        return
+    outputs = []
+    for pdf in pdfs:
+        standard, _ = infer_metadata_from_path(pdf, source_root)
+        output = find_existing_output(build_output_dir(source_root, pdf, output_root), pdf.stem, standard, args.languages)
+        if output is None:
+            raise ValueError(f"Cannot rebuild selected combined XML: missing output for {pdf}")
+        outputs.append(output)
+    if len(set(outputs)) != len(outputs):
+        raise ValueError("Selected PDFs map to the same output XML.")
+    from academic_content_pipeline.moodle_combiner import rebuild_combined_xml
+    combined = rebuild_combined_xml(combined_root, source_paths=outputs)
+    print(f"Rebuilt {len(combined)} selected combined Moodle XML file(s).")
 
 
 if __name__ == "__main__":

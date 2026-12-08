@@ -144,7 +144,7 @@ def _check_checkpoints(source_hashes: dict[Path, str]) -> None:
                 raise ValueError(f"Question-generation checkpoint is incomplete or missing outputs: {checkpoint}")
 
 
-def _rebuild_combined_xml(root: Path) -> list[Path]:
+def _rebuild_combined_xml(root: Path, source_paths: set[Path] | None = None) -> list[Path]:
     sections: dict[Path, list[str]] = {}
     source_hashes: dict[Path, str] = {}
     existing_combined: list[Path] = []
@@ -162,6 +162,8 @@ def _rebuild_combined_xml(root: Path) -> list[Path]:
                 continue
             if path.suffix.casefold() != ".xml":
                 continue
+            if source_paths is not None and path not in source_paths:
+                continue
             if path.is_symlink() or not path.resolve().is_relative_to(root):
                 raise ValueError(f"XML is a symlink or outside the output root: {path}")
             data = path.read_bytes()
@@ -176,10 +178,14 @@ def _rebuild_combined_xml(root: Path) -> list[Path]:
                     break
                 directory = directory.parent
 
+    if source_paths is not None and set(source_hashes) != source_paths:
+        missing = sorted(source_paths - set(source_hashes))
+        raise ValueError(f"Selected XML is not a visible Moodle question file: {missing}")
     _check_checkpoints(source_hashes)
-    for path in existing_combined:
-        if path.parent not in sections and _owned_combined(path):
-            sections[path.parent] = []
+    if source_paths is None:
+        for path in existing_combined:
+            if path.parent not in sections and _owned_combined(path):
+                sections[path.parent] = []
     destinations = [
         directory / combined_name_for_directory(directory)
         for directory in sorted(sections)
@@ -194,17 +200,28 @@ def _rebuild_combined_xml(root: Path) -> list[Path]:
         content = PREFIX + "\n".join(sections[destination.parent]) + "\n</quiz>\n"
         _atomic_write(destination, content.encode("utf-8"))
     destination_set = set(destinations)
-    for path in existing_combined:
-        if path not in destination_set and _owned_combined(path):
-            path.unlink()
+    if source_paths is None:
+        for path in existing_combined:
+            if path not in destination_set and _owned_combined(path):
+                path.unlink()
     return destinations
 
 
-def rebuild_combined_xml(output_root: Path) -> list[Path]:
+def rebuild_combined_xml(output_root: Path, *, source_paths: list[Path] | None = None) -> list[Path]:
     """Rebuild one combined import per output directory containing question XML."""
     root = Path(output_root).resolve()
     if not root.is_dir():
         raise ValueError(f"Output root is not a directory: {root}")
+    selected = None
+    if source_paths is not None:
+        selected = set()
+        for source in source_paths:
+            source = Path(source)
+            if source.is_symlink() or not source.resolve().is_relative_to(root) or not source.is_file():
+                raise ValueError(f"Selected XML is missing, a symlink, or outside the output root: {source}")
+            selected.add(source.resolve())
+        if len(selected) != len(source_paths) or not selected:
+            raise ValueError("Selected XML files must be unique and non-empty.")
     lock = root / ".moodle-combiner.lock"
     try:
         handle = lock.open("x", encoding="utf-8")
@@ -215,6 +232,6 @@ def rebuild_combined_xml(output_root: Path) -> list[Path]:
     try:
         with handle:
             handle.write(f"{os.getpid()}\n")
-        return _rebuild_combined_xml(root)
+        return _rebuild_combined_xml(root, selected)
     finally:
         lock.unlink()

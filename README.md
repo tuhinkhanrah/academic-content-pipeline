@@ -775,6 +775,41 @@ This uses the reorganized vault path as the output layout. Existing XMLs without
 checkpoints cannot be resumed; checkpoints must match the requested category and
 other resume settings.
 
+#### Select specific PDFs
+
+Pass `--selection-manifest PATH` to process only the PDFs listed in a reviewed
+YAML manifest. Paths are relative to the manifest's directory; each entry must
+include its PDF's SHA-256. All files must also be inside `--source-root` and
+the selected `--subtree`. The full manifest is checked before extraction starts.
+Without this option, discovery is unchanged.
+
+```yaml
+schema-version: 1
+exam: jee-main
+reviewed: true
+papers:
+  - path: 2026/example.pdf
+    sha256: "<64-character lowercase SHA-256>"
+```
+
+For example, after reviewing the JEE Main selection and setting `reviewed: true`:
+
+```bash
+python scripts/run_path_mirrored_extraction.py \
+  --source-root ../question-papers-vault \
+  --subtree previous-year-question-bank/jee-main \
+  --selection-manifest ../question-papers-vault/previous-year-question-bank/jee-main/moodle-selection-2028.yaml \
+  --output-root ../question-papers-vault-moodle \
+  --languages english --resume
+```
+
+Run separately with the desired language combinations. Adding a PDF does not
+change the selection; review and update the manifest and hashes explicitly.
+With `--rebuild-combined-xml`, the combined files along selected output paths
+contain only the selected PDFs for the requested language combination, and all
+selected outputs must exist. Unselected branch combined files are left untouched;
+rebuild them separately if needed. Other previously generated XMLs are not removed.
+
 #### Optional marking-scheme prompt context
 
 ```bash

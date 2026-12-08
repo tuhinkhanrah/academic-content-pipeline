@@ -167,7 +167,7 @@ def command_for_spec(
     languages: str,
     standards: str | None,
     tags: str,
-    difficulty_mix: str,
+    difficulty_mix: str | None,
     num_tests: int | None,
     max_paper_attempts: int,
     sample_pdf: Path | None,
@@ -200,11 +200,11 @@ def command_for_spec(
         languages,
         "--tags",
         tags,
-        "--difficulty-mix",
-        difficulty_mix,
         "--max-paper-attempts",
         str(max_paper_attempts),
     ]
+    if difficulty_mix is not None:
+        command.extend(["--difficulty-mix", difficulty_mix])
     if num_tests is not None:
         command.extend(["--num-tests", str(num_tests)])
     if source_root is not None:
@@ -302,8 +302,8 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument("--tags", default="", help="Comma-separated global tags.")
     parser.add_argument(
         "--difficulty-mix",
-        default="easy:0.2,medium:0.5,hard:0.3",
-        help="Difficulty ratios passed to the paper generator.",
+        default=None,
+        help="Override spec difficulty ratios; otherwise use the spec or generator default.",
     )
     parser.add_argument(
         "--num-tests",

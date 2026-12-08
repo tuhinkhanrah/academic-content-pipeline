@@ -172,6 +172,7 @@ class PathMirroredPaperGenerationTests(unittest.TestCase):
         self.assertIn("--spec", command)
         self.assertEqual("1", command[command.index("--num-tests") + 1])
         self.assertEqual("2", command[command.index("--max-paper-attempts") + 1])
+        self.assertEqual("easy:0.2,medium:0.5,hard:0.3", command[command.index("--difficulty-mix") + 1])
         self.assertIn("--resume", command)
         self.assertNotIn("--force", command)
 
@@ -223,7 +224,22 @@ class PathMirroredPaperGenerationTests(unittest.TestCase):
             self.assertEqual(result, 0)
             self.assertIn("Prepared 1 spec(s)", output.getvalue())
             self.assertNotIn("--num-tests", output.getvalue())
+            self.assertNotIn("--difficulty-mix", output.getvalue())
             self.assertFalse(output_root.exists())
+
+    def test_explicit_difficulty_mix_is_forwarded_in_dry_run(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            spec = root / "batch.yaml"
+            spec.write_text("exam_name: NEET UG\ntest_count: 1\npapers: []\n", encoding="utf-8")
+            output = StringIO()
+            with redirect_stdout(output):
+                result = main([
+                    "--spec-root", str(root), "--output-root", str(root / "out"),
+                    "--difficulty-mix", "easy:0.1,medium:0.6,hard:0.3", "--dry-run",
+                ])
+            self.assertEqual(result, 0)
+            self.assertIn("--difficulty-mix easy:0.1,medium:0.6,hard:0.3", output.getvalue())
 
     def test_reference_paper_is_forwarded_in_dry_run(self):
         with tempfile.TemporaryDirectory() as temporary_directory:

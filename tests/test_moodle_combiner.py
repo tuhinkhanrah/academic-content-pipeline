@@ -37,6 +37,27 @@ def combined_path(directory):
 
 
 class MoodleCombinerTests(unittest.TestCase):
+    def test_selected_rebuild_excludes_other_languages_and_leaves_other_branches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            selected_dir = root / "selected"
+            other_dir = root / "other"
+            selected_dir.mkdir()
+            other_dir.mkdir()
+            chosen = selected_dir / "english.xml"
+            chosen.write_text(question_xml("english", "Chosen"), encoding="utf-8")
+            (selected_dir / "bengali.xml").write_text(question_xml("bengali", "Other language"), encoding="utf-8")
+            (other_dir / "old.xml").write_text(question_xml("other", "Other paper"), encoding="utf-8")
+            rebuild_combined_xml(root)
+            old_combined = combined_path(other_dir).read_bytes()
+            rebuild_combined_xml(root, source_paths=[chosen])
+            names = [
+                q.findtext("name/text") for q in ET.parse(combined_path(root)).getroot()
+                if q.get("type") != "category"
+            ]
+            self.assertEqual(names, ["Chosen"])
+            self.assertEqual(combined_path(other_dir).read_bytes(), old_combined)
+
     def test_combined_filename_uses_containing_directory(self):
         self.assertEqual(
             combined_name_for_directory(Path("2013")),
