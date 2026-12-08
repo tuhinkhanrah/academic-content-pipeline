@@ -575,7 +575,7 @@ def command_for_input(
     pdf_engine: str,
     num_questions: int,
     num_papers: int,
-    difficulty_mix: str,
+    difficulty_mix: str | None,
     page_range: List[int] | None,
     exam_duration_minutes: int | None,
     spec_path: Path | None,
@@ -620,9 +620,9 @@ def command_for_input(
         str(num_questions),
         "--num-papers",
         str(num_papers),
-        "--difficulty-mix",
-        difficulty_mix,
     ]
+    if difficulty_mix is not None:
+        command.extend(["--difficulty-mix", difficulty_mix])
     if source_root is not None and output_format == "xml":
         command.extend(["--source-root", str(source_root)])
     if top_category is not None:
@@ -710,7 +710,7 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument("--pdf-engine", choices=["html", "tex"], default="html", help="PDF rendering engine.")
     parser.add_argument("--num-questions", type=int, default=5, help="Questions to generate per source file.")
     parser.add_argument("--num-papers", type=int, default=1, help="Split XML questions across this many papers.")
-    parser.add_argument("--difficulty-mix", default="easy:0.2,medium:0.5,hard:0.3", help="Difficulty ratios.")
+    parser.add_argument("--difficulty-mix", default=None, help="Override the spec's difficulty ratios.")
     parser.add_argument("--page-range", type=int, nargs=2, metavar=("START", "END"), help="Optional 1-based PDF page range.")
     parser.add_argument("--exam-duration-minutes", type=int, default=None, help="Optional exam duration for PDF output.")
     parser.add_argument(

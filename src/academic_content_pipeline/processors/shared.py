@@ -210,6 +210,15 @@ def build_generated_output_stem(
     return f"{safe_stem}{qualifier_token}_{language_prefix}"
 
 
+def instruction_profile_with_duration(
+    profile: Dict[str, Any], duration_override: Optional[int]
+) -> Dict[str, Any]:
+    """Keep the structured instruction profile consistent with an explicit duration."""
+    if duration_override is None or not isinstance(profile.get("exam"), dict):
+        return profile
+    return {**profile, "exam": {**profile["exam"], "duration_minutes": duration_override}}
+
+
 def build_paper_metadata(
     spec_data: Dict[str, Any],
     subjects: List[Dict[str, Any]],

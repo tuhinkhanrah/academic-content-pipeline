@@ -17,6 +17,7 @@ dist/
 **/.tmp/
 **/.tmp/**
 .failed/
+.reviews/
 
 # IDE/Editor Configs
 .vscode/

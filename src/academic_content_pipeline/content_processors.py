@@ -14,9 +14,11 @@ from .processors.shared import (
     write_text_atomically,
 )
 from .processors.difficulty import (
+    DEFAULT_DIFFICULTY_MIX,
     _normalize_subject_key,
     _parse_difficulty_mix,
     _allocate_subject_difficulty_counts,
+    resolve_difficulty_mix,
     build_chapter_difficulty_hint,
     build_chapter_difficulty_contract,
     build_global_difficulty_hint,

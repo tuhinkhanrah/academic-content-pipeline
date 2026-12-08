@@ -3,6 +3,8 @@
 schema_version: '1.0'
 exam_name: JEE Advanced
 paper_title: Paper 2
+duration_minutes: 180
+difficulty_mix: "easy:0,medium:0.53,hard:0.47"
 chapter_generation:
   enabled: true
   max_questions_per_request: 15
@@ -16,6 +18,7 @@ instruction_profile:
   exam:
     name: JEE Advanced
     paper_name: Paper 2
+    duration_minutes: 180
     total_marks: 180
   global_instructions:
     - Generate exactly 18 questions for each of Mathematics, Physics, and Chemistry.

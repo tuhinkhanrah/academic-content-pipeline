@@ -24,9 +24,13 @@ from ..prompt_paths import canonical_prompt_path
 from .shared import (
     _check_preserved_questions, _repair_malformed_xml, _xml_syntax_error,
     build_generated_output_stem, build_paper_metadata, load_yaml_or_json_file,
-    write_text_atomically,
+    instruction_profile_with_duration, write_text_atomically,
 )
-from .difficulty import build_global_difficulty_hint, build_subject_difficulty_contract
+from .difficulty import (
+    build_global_difficulty_hint,
+    build_subject_difficulty_contract,
+    resolve_difficulty_mix,
+)
 from .question_types import build_question_type_contract
 
 PROMPTS_DIR = Path("prompts")
@@ -77,7 +81,7 @@ class PaperGenerator:
         languages: Optional[List[str]] = None,
         standards: str = "General",
         tags: str = "",
-        difficulty_mix: str = "easy:0.2,medium:0.5,hard:0.3",
+        difficulty_mix: Optional[str] = None,
         output_format: str = "xml",
         pdf_engine: str = "html",
         sample_pdf: Optional[Path] = None,
@@ -161,6 +165,14 @@ class PaperGenerator:
                 "subjects": [{"name": spec_path.stem, "syllabus_file": str(spec_path), "total_questions": 10}],
             }
 
+        spec_difficulty_mix = spec_data.get("difficulty_mix")
+        spec_data["difficulty_mix"] = resolve_difficulty_mix(
+            self.difficulty_mix,
+            str(spec_difficulty_mix) if spec_difficulty_mix is not None else None,
+        )
+        if self.difficulty_mix is not None:
+            spec_data.pop("difficulty_by_subject", None)
+
         exam_name = spec_data.get("exam_name", "MOCK_EXAM")
         base_output_stem = "mock_bank" if self.output_format == "xml" else "mock_paper"
         generated_stem = build_generated_output_stem(
@@ -181,7 +193,9 @@ class PaperGenerator:
             self.exam_duration_minutes,
         )
         if spec_data.get("instruction_profile"):
-            self.rules_dict["instruction_profile"] = spec_data["instruction_profile"]
+            self.rules_dict["instruction_profile"] = instruction_profile_with_duration(
+                spec_data["instruction_profile"], self.exam_duration_minutes
+            )
             self.rules_dict["instruction_file"] = None
         question_type_contract = build_question_type_contract(
             spec_data,

@@ -3,6 +3,8 @@
 schema_version: '1.0'
 exam_name: NEET UG
 paper_title: Full Mock Test
+duration_minutes: 180
+difficulty_mix: "easy:0.2,medium:0.63,hard:0.17"
 chapter_generation:
   enabled: true
   max_questions_per_request: 15
@@ -15,6 +17,7 @@ instruction_profile:
   exam:
     name: NEET UG
     paper_name: Full Mock Test
+    duration_minutes: 180
     total_marks: 720
   global_instructions:
     - Generate exactly 45 Physics, 45 Chemistry, and 90 Biology questions.

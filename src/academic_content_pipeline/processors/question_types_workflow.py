@@ -130,50 +130,55 @@ class _SeparateTypeRun:
                     markdown_text.encode("utf-8")
                 ).hexdigest()
                 saved_source_digest = saved_manifest.get("source_sha256")
-                manifest_matches = (
-                    saved_manifest.get("status")
-                    in {"in_progress", "completed"}
-                    and saved_manifest.get("target_questions")
-                    == generation_question_count
-                    and (
-                        (
-                            generator.adaptive_spec_manifest_path is not None
-                            and isinstance(saved_manifest.get("spec"), dict)
-                        )
-                        or (
-                            generator.spec_path is not None
-                            and saved_manifest.get("spec_sha256")
-                            == hashlib.sha256(
-                                generator.spec_path.read_bytes()
-                            ).hexdigest()
-                        )
+                mismatches = []
+                if saved_manifest.get("status") not in {"in_progress", "completed"}:
+                    mismatches.append(f"status: checkpoint={saved_manifest.get('status')!r}")
+                if saved_manifest.get("target_questions") != generation_question_count:
+                    mismatches.append(
+                        f"target questions: checkpoint={saved_manifest.get('target_questions')!r}, "
+                        f"current={generation_question_count}"
                     )
-                )
-                manifest_matches = (
-                    manifest_matches
-                    and saved_manifest.get("languages")
-                    == [
-                        language.strip().casefold()
-                        for language in generator.languages
-                        if language.strip()
-                    ]
-                    and saved_manifest.get("translate_to")
-                    == [
-                        language.strip().casefold()
-                        for language in generator.translate_to
-                    ]
-                    and (
-                        saved_source_digest is None
-                        or saved_source_digest == source_digest
+                if not (
+                    generator.adaptive_spec_manifest_path is not None
+                    and isinstance(saved_manifest.get("spec"), dict)
+                ):
+                    if generator.spec_path is None:
+                        mismatches.append("no matching embedded or current spec")
+                    else:
+                        spec_digest = hashlib.sha256(generator.spec_path.read_bytes()).hexdigest()
+                        if saved_manifest.get("spec_sha256") != spec_digest:
+                            mismatches.append(
+                                f"spec file SHA-256 ({generator.spec_path}): "
+                                f"checkpoint={saved_manifest.get('spec_sha256')!r}, current={spec_digest}"
+                            )
+                languages = [
+                    language.strip().casefold()
+                    for language in generator.languages if language.strip()
+                ]
+                translations = [
+                    language.strip().casefold() for language in generator.translate_to
+                ]
+                if saved_manifest.get("languages") != languages:
+                    mismatches.append(
+                        f"languages: checkpoint={saved_manifest.get('languages')!r}, current={languages!r}"
                     )
-                )
-                if "output_integrity" in saved_manifest and not manifest_matches:
+                if saved_manifest.get("translate_to") != translations:
+                    mismatches.append(
+                        f"translations: checkpoint={saved_manifest.get('translate_to')!r}, current={translations!r}"
+                    )
+                if saved_source_digest is not None and saved_source_digest != source_digest:
+                    mismatches.append(
+                        f"chapter content SHA-256 ({input_file}; UTF-8 text after YAML conversion "
+                        f"or PDF OCR): checkpoint={saved_source_digest}, current={source_digest}"
+                    )
+                if "output_integrity" in saved_manifest and mismatches:
                     raise ValueError(
-                        f"Chapter checkpoint settings differ: {adaptive_manifest_path}. "
-                        "Use the original source, spec, and language settings, "
-                        "or --force to regenerate."
+                        f"Chapter checkpoint settings differ: {adaptive_manifest_path}.\n"
+                        + "\n".join(f"- {mismatch}" for mismatch in mismatches)
+                        + "\nUse the original settings, a fresh output directory, "
+                        "or --force to regenerate after reviewing existing outputs."
                     )
-                if manifest_matches:
+                if not mismatches:
                     try:
                         separate_type_allocations = (
                             parse_adaptive_question_type_plan(

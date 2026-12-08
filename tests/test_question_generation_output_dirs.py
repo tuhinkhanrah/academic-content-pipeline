@@ -28,6 +28,7 @@ from academic_content_pipeline.content_processors import (
 from academic_content_pipeline.mistral_ocr import MistralOCREngine, OCRResult
 from academic_content_pipeline.moodle_categories import build_category_path
 from academic_content_pipeline.artifact_translator import translate_assessment_artifact
+from academic_content_pipeline.chapter_sources import load_chapter_text
 import academic_content_pipeline.unified_pipeline as unified_pipeline
 from academic_content_pipeline.unified_pipeline import main as pipeline_main
 
@@ -414,6 +415,67 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
             self.assertEqual(
                 ET.parse(translated).getroot()[0].findtext("category/text"),
                 "$module$/top/Bank/chapter/english_bengali",
+            )
+
+    def test_checkpoint_mismatch_identifies_content_and_settings(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source = root / "chapter.yaml"
+            source.write_text(
+                "schema_version: 1\ndocument_type: chapter-syllabus\nid: chapter\n"
+                "title: Current chapter\norder: 1\nplaceholder: false\n"
+                "topics:\n  - title: Topic\n    subtopics: [Detail]\n",
+                encoding="utf-8",
+            )
+            spec = root / "spec.yaml"
+            spec_text = (
+                "exam_name: NEET UG\n"
+                "total_questions: 1\n"
+                "grading_profiles:\n  - mode: single-choice\n"
+                "    correct: 4\n    incorrect: -1\n    unanswered: 0\n"
+                "question_types:\n  mode: adaptive\n  types:\n"
+                "  - type: conceptual-mcq\n    weight: 1.0\n"
+            )
+            spec.write_text(spec_text, encoding="utf-8")
+            output = root / "output"
+            output.mkdir()
+            manifest = output / "chapter_neet_ug_english_question_types.json"
+            saved_hash = hashlib.sha256(b"# Old chapter\n").hexdigest()
+            current_hash = hashlib.sha256(load_chapter_text(source).encode()).hexdigest()
+            self.assertNotEqual(hashlib.sha256(source.read_bytes()).hexdigest(), current_hash)
+            checkpoint = {
+                "status": "in_progress", "target_questions": 2, "output_integrity": {},
+                "languages": ["hindi"], "translate_to": ["bengali"],
+                "source_sha256": saved_hash, "spec_sha256": "a" * 64,
+                "spec": {"format": "yaml", "content": spec_text},
+            }
+            manifest.write_text(json.dumps(checkpoint), encoding="utf-8")
+            options = dict(
+                communicator=SimpleNamespace(generate=lambda **kwargs: self.fail("unexpected generation")),
+                ocr_engine=object(), spec_path=spec, separate_by_question_type=True,
+                source_root=root,
+            )
+            generator = QuestionGenerator(**options, adaptive_spec_manifest_path=manifest)
+            with self.assertRaises(ValueError) as failure:
+                generator.process_file(source, output, output_dir_is_work_dir=True)
+            message = str(failure.exception)
+            self.assertIn(str(manifest), message)
+            self.assertIn(f"chapter content SHA-256 ({source}", message)
+            self.assertIn(f"checkpoint={saved_hash}, current={current_hash}", message)
+            self.assertIn("target questions: checkpoint=2, current=1", message)
+            self.assertIn("languages: checkpoint=['hindi'], current=['english']", message)
+            self.assertIn("translations: checkpoint=['bengali'], current=[]", message)
+            self.assertNotIn("spec file SHA-256", message)
+
+            checkpoint.update(target_questions=1, languages=["english"], translate_to=[],
+                              source_sha256=current_hash)
+            manifest.write_text(json.dumps(checkpoint), encoding="utf-8")
+            with self.assertRaises(ValueError) as failure:
+                QuestionGenerator(**options).process_file(source, output, output_dir_is_work_dir=True)
+            self.assertIn(
+                f"spec file SHA-256 ({spec}): checkpoint={'a' * 64!r}, "
+                f"current={hashlib.sha256(spec_text.encode()).hexdigest()}",
+                str(failure.exception),
             )
 
     def test_question_generator_resumes_using_embedded_spec(self):
@@ -1027,6 +1089,7 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
                 self.assertIn("--adaptive-spec-manifest", resume_command)
                 self.assertIn(str(manifest), resume_command)
                 self.assertNotIn(str(new_spec), resume_command)
+                self.assertNotIn("--difficulty-mix", resume_command)
                 self.assertIn("--split-large-question-types", resume_command)
                 self.assertEqual(
                     resume_command[
@@ -1040,6 +1103,14 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
                 self.assertIn("--force", forced_command)
                 self.assertNotIn("--adaptive-spec-manifest", forced_command)
                 self.assertIn(str(new_spec), forced_command)
+
+                self.assertEqual(question_batch_main(
+                    [*base_args, "--difficulty-mix", "easy:0.1,medium:0.66,hard:0.24"]), 0)
+                override_command = execute.call_args.args[0]
+                self.assertEqual(
+                    override_command[override_command.index("--difficulty-mix") + 1],
+                    "easy:0.1,medium:0.66,hard:0.24",
+                )
 
                 missing_spec = root / "missing-spec.yaml"
                 no_new_spec_args = list(base_args)
@@ -1440,6 +1511,10 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
                 self.assertEqual(tutorial_batch_main(args + ["--force", "--mode", "agent", "--fix-tutorial"]), 0)
                 self.assertIn("--fix-tutorial", execute.call_args.args[0])
 
+            with patch("run_path_mirrored_tutorial.execute_command", return_value=0) as execute:
+                self.assertEqual(tutorial_batch_main(args + ["--force", "--skip-html-mathjax-validation"]), 0)
+                self.assertIn("--skip-html-mathjax-validation", execute.call_args.args[0])
+
             (output_parent / "kebo101" / "kebo101_neet_ug_english.pdf").write_bytes(b"pdf")
             with patch("run_path_mirrored_tutorial.execute_command", return_value=0) as execute:
                 self.assertEqual(tutorial_batch_main(args + ["--generate-pdf"]), 0)
@@ -1481,12 +1556,13 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
             other = target.with_name("unit_jee_advanced_english_hindi.html")
             other.write_text("other", encoding="utf-8")
             args = ["--source-root", str(source_root), "--output-root", str(root / "output"),
-                    "--mode", "agent", "--fix-existing-tutorial"]
+                    "--mode", "agent", "--fix-existing-tutorial", "--skip-html-mathjax-validation"]
             with patch("run_path_mirrored_tutorial.execute_command", return_value=0) as execute:
                 self.assertEqual(tutorial_batch_main(args), 0)
                 command = execute.call_args.args[0]
                 self.assertEqual(command[command.index("--input-file") + 1], str(source))
                 self.assertEqual(command[command.index("--fix-existing-html") + 1], str(target))
+                self.assertIn("--skip-html-mathjax-validation", command)
                 self.assertNotIn("--force", command)
             duplicate = source.with_suffix(".md")
             duplicate.write_text("# Unit", encoding="utf-8")
@@ -1508,7 +1584,7 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
             html = root / "unit.html"
             html.write_text("html", encoding="utf-8")
             argv = ["pipeline", "agent", "generate-tutorial", "--input-file", str(source),
-                    "--fix-existing-html", str(html)]
+                    "--fix-existing-html", str(html), "--skip-html-mathjax-validation"]
             with patch("sys.argv", argv), \
                  patch.dict("os.environ", {"GEMINI_API_KEY": "test"}, clear=True), \
                  patch("academic_content_pipeline.unified_pipeline.setup_logger"), \
@@ -1518,6 +1594,7 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
                 pipeline_main()
             ocr.assert_not_called()
             self.assertTrue(generator_class.call_args.kwargs["fix_tutorial"])
+            self.assertTrue(generator_class.call_args.kwargs["skip_html_mathjax_validation"])
             generator_class.return_value.fix_existing_html.assert_called_once_with(source, html)
             generator_class.return_value.process_file.assert_not_called()
 
@@ -1574,6 +1651,8 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
                         argv.append("--review-tutorial")
                     if fix:
                         argv.append("--fix-tutorial")
+                    if review:
+                        argv.append("--skip-html-mathjax-validation")
                     with patch("sys.argv", argv), \
                          patch.dict("os.environ", {"GEMINI_API_KEY": "test", "MISTRAL_API_KEY": "test"}), \
                          patch("academic_content_pipeline.unified_pipeline.setup_logger"), \
@@ -1588,6 +1667,7 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
                     )
                     self.assertEqual(generator_class.call_args.kwargs["review_tutorial"], review)
                     self.assertEqual(generator_class.call_args.kwargs["fix_tutorial"], fix)
+                    self.assertEqual(generator_class.call_args.kwargs["skip_html_mathjax_validation"], review)
 
     def test_tutorial_batch_render_pdf_keeps_output_beside_html(self):
         with tempfile.TemporaryDirectory() as temporary_directory:

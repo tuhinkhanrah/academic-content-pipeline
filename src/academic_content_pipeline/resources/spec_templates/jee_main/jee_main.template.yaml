@@ -3,6 +3,8 @@
 schema_version: '1.0'
 exam_name: JEE Main
 paper_title: Paper 1 - B.E./B.Tech.
+duration_minutes: 180
+difficulty_mix: "easy:0.2,medium:0.5,hard:0.3"
 chapter_generation:
   enabled: true
   max_questions_per_request: 15
@@ -15,6 +17,7 @@ instruction_profile:
   exam:
     name: JEE Main
     paper_name: Paper 1 - B.E./B.Tech.
+    duration_minutes: 180
     total_marks: 300
   global_instructions:
     - Generate exactly 25 questions for each subject: 20 single-correct MCQs followed by 5 numerical-answer questions.

@@ -457,7 +457,7 @@ Specify exactly one source: `--input-file` or `--input-dir`.
 | `--num-questions COUNT` | Target number of questions synthesized per source. | `5` |
 | `--num-papers COUNT` | Split generated XML questions across this many paper files. | `1` |
 | `--separate-by-question-type` | Write exact or adaptively planned question types as separate Moodle XML files. Requires `--spec`, Moodle XML output, and `--num-papers 1`. | False |
-| `--difficulty-mix MIX` | Comma-separated difficulty ratios. | `easy:0.2,medium:0.5,hard:0.3` |
+| `--difficulty-mix MIX` | Override the difficulty ratios from the spec. | Spec value, or generic fallback `easy:0.2,medium:0.5,hard:0.3` |
 | `--exam-duration-minutes MINUTES` | Exam duration for PDF output. | None |
 | `--translate-to LANGUAGES` | After generation, create English-master bilingual artifacts for comma-separated non-English languages. | None |
 | `--repair-invalid-xml` | Attempt AI syntax repair for malformed generation responses. | False |
@@ -482,7 +482,7 @@ python -m academic_content_pipeline.unified_pipeline agent generate-paper \
 | `--resume` | Resume a compatible batch checkpoint; creates a new run when no checkpoint exists. | False |
 | `--max-paper-attempts COUNT` | Maximum new generation attempts for each unfinished paper per invocation. | `3` |
 | `--repair-invalid-xml` | Attempt AI syntax repair for malformed paper responses. | False |
-| `--difficulty-mix MIX` | Comma-separated difficulty ratios. | `easy:0.2,medium:0.5,hard:0.3` |
+| `--difficulty-mix MIX` | Override the difficulty ratios from the spec. | Spec value, or generic fallback `easy:0.2,medium:0.5,hard:0.3` |
 | `--exam-duration-minutes MINUTES` | Exam duration for PDF output. | None |
 | `--reference-paper [PAPER_ID=]PATH` | Add a PDF or OCR Markdown reference; repeat for paper-specific batch references. Mutually exclusive with `--sample-pdf` and `--no-reference-paper`. | None |
 | `--sample-pdf PATH` | Deprecated alias for `--reference-paper`. | None |
@@ -545,6 +545,14 @@ Before failing, the HTML generator makes one formatting-only repair request:
 it preserves the document structure and scientific content while moving
 translated labels outside MathJax. It retains the original draft and repaired
 response for diagnosis.
+To temporarily bypass only this translated-text MathJax check and its automatic
+repair, use `--skip-html-mathjax-validation` with either the unified tutorial
+command or the mirrored tutorial runner. Other existing HTML and syllabus checks
+are unchanged.
+The generation and review prompts still prohibit translated text in math, and
+AI review or correction may still report it as a blocking finding. Output can
+contain unrenderable translated math; inspect and correct it before publication.
+The bypass is opt-in and does not affect already-running processes.
 The checks map each YAML subtopic as written; separate compound concepts into
 reviewed subtopics for more granular checks. Compound subtopics still require
 manual concept-by-concept coverage review.
@@ -558,7 +566,7 @@ Use `--review-tutorial` for a separate AI review of the generated draft against
 the source and exam profile, including correctness, level, meaningful coverage and translation. This
 adds one model request per tutorial. The draft, review prompt, raw response and
 JSON findings (including draft and source hashes) are retained under
-`.tmp/reviews`. Findings are reported as warnings and the draft is still
+`.tmp/.reviews`. Findings are reported as warnings and the draft is still
 rendered; investigate and correct them before publication. A review failure or
 invalid review response stops generation. An empty findings list is not proof
 of correctness or human approval. The review does not modify the tutorial.
@@ -576,7 +584,7 @@ findings reach zero. Corrected HTML is validated before each review. Identical
 blocking findings in consecutive reviews stop the process early; remaining
 blocking findings after three corrections or invalid responses stop generation
 before rendering. The original draft, review prompts, responses, reports, raw
-edit payloads and corrected responses remain under `.tmp/reviews`. This option
+edit payloads and corrected responses remain under `.tmp/.reviews`. This option
 implies `--review-tutorial` and adds up to seven requests after generation.
 
 The managed Antigravity agent already reasons and supports code execution; the
@@ -604,7 +612,7 @@ python -m academic_content_pipeline.unified_pipeline agent generate-tutorial \
 ```
 
 The source must correspond to the tutorial and the languages and standard must
-match it. The original HTML is saved under its `.tmp/reviews` directory. Only a
+match it. The original HTML is saved under its `.tmp/.reviews` directory. Only a
 corrected draft that passes structural checks and has zero remaining `"blocking"`
 findings in its verification review replaces the HTML; an initial review with
 zero `"blocking"` findings leaves it untouched. Unchanged blocking findings,
@@ -612,7 +620,9 @@ blocking findings remaining after three corrections, invalid output, or a
 source/HTML change detected during review stops replacement. When a corrected
 draft still has blocking findings, a `.resume.json` checkpoint is saved alongside
 its review report and draft, and its path is logged. Resume it with the same
-arguments plus `--resume-tutorial-review PATH`. The source file, original HTML,
+arguments plus `--resume-tutorial-review PATH`. Existing checkpoints in the
+legacy `.tmp/reviews` directory can also be resumed using their saved paths.
+The source file, original HTML,
 review settings, source text, source images, report and draft must still match;
 a resumed run starts a new three-correction budget. Checkpoints made before this
 feature cannot be resumed because they lack the required original-file identity.
@@ -640,6 +650,7 @@ python -m academic_content_pipeline.unified_pipeline agent generate-tutorial \
 | `--generate-pdf` | Render the generated tutorial to PDF. | False |
 | `--review-tutorial` | Run an additional AI review of the generated draft. | False |
 | `--fix-tutorial` | Agent HTML generation: review and correct up to three times; implies `--review-tutorial`. | False |
+| `--skip-html-mathjax-validation` | Skip the translated-text MathJax check and automatic repair. | False |
 | `--fix-existing-html PATH` | Review and correct existing HTML against the chapter `--input-file`, without regeneration. | None |
 | `--resume-tutorial-review PATH` | Resume existing-HTML correction from a saved `.resume.json` checkpoint. | None |
 | `--render-pdf` | Render existing HTML input to PDF beside the HTML; do not run AI generation. | False |
@@ -1008,6 +1019,10 @@ original allocation rules. `--force` regenerates using the currently selected
 spec when one is available; if not, it falls back to the embedded spec (subject
 to the older-layout restriction above).
 Language settings and saved output integrity must still match for reuse.
+Checkpoint mismatch errors identify the differing settings and relevant hashes.
+The checkpoint's chapter-content SHA-256 is calculated from UTF-8 text used for
+generation: converted Markdown for YAML sources, OCR text for PDFs, or the
+Markdown text itself. It is not necessarily the hash of the source file bytes.
 Completed legacy checkpoints without an embedded spec can still be skipped
 when their saved files, categories, checksums and question counts validate;
 an incomplete legacy checkpoint still needs its original spec to resume.
@@ -1067,7 +1082,7 @@ and other non-Moodle assets are not changed.
 | `--pdf-engine html\|tex` | Select PDF rendering engine. | `html` |
 | `--num-questions COUNT` | Questions generated per source file. | `5` |
 | `--num-papers COUNT` | Split XML across this many paper files. | `1` |
-| `--difficulty-mix MIX` | Difficulty ratios. | `easy:0.2,medium:0.5,hard:0.3` |
+| `--difficulty-mix MIX` | Override spec difficulty ratios. | Spec value, or generic fallback `easy:0.2,medium:0.5,hard:0.3` |
 | `--page-range START END` | Optional 1-based PDF page range. | All pages |
 | `--exam-duration-minutes MINUTES` | Exam duration for PDF output. | None |
 | `--spec PATH` | Explicit YAML/JSON spec; otherwise select a matching subject template. | Inferred |
@@ -1220,7 +1235,7 @@ per-paper scheme; use a new output directory or `--force` for a fresh run.
 | `--year YYYY` | Add a four-digit year to output paths and Moodle categories. | None |
 | `--standards STANDARD` | Override the standard inferred from the spec path. | Inferred |
 | `--tags TAGS` | Comma-separated global tags. | Empty |
-| `--difficulty-mix MIX` | Difficulty ratios. | `easy:0.2,medium:0.5,hard:0.3` |
+| `--difficulty-mix MIX` | Override spec difficulty ratios. | Spec value, or generic fallback `easy:0.2,medium:0.5,hard:0.3` |
 | `--num-tests COUNT` | Override the test-set count from the batch spec. | Batch spec value (for example, `50`) |
 | `--max-paper-attempts COUNT` | Maximum generation attempts per unfinished paper. | `3` |
 | `--reference-paper [PAPER_ID=]PATH` | PDF/OCR Markdown reference; repeat for paper-specific mappings. | None |
@@ -1295,6 +1310,7 @@ mode. Re-render any stale PDFs separately.
 | `--generate-pdf` | Render generated tutorials to PDF. | False |
 | `--review-tutorial` | Run an additional AI review for each newly generated draft. | False |
 | `--fix-tutorial` | Review, correct and re-review newly generated agent HTML tutorials. | False |
+| `--skip-html-mathjax-validation` | Skip the translated-text MathJax check and automatic repair. | False |
 | `--fix-existing-tutorial` | Review and correct matching existing agent HTML tutorials without regeneration. | False |
 | `--render-pdf` | Re-render existing HTML to PDFs beside it without AI generation. | False |
 | `--disable-ocr-cache` | Force fresh Mistral OCR. | False |

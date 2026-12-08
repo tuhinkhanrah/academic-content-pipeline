@@ -1,9 +1,23 @@
 """Difficulty content processing."""
 
 import re
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from ..prompt_sections import prompt_fragment
+
+DEFAULT_DIFFICULTY_MIX = "easy:0.2,medium:0.5,hard:0.3"
+
+
+def resolve_difficulty_mix(
+    cli_mix: Optional[str],
+    spec_mix: Optional[str],
+) -> str:
+    """Choose an explicit CLI mix, then the spec mix, then the generic fallback."""
+    if cli_mix is not None:
+        return cli_mix
+    if spec_mix is not None:
+        return spec_mix
+    return DEFAULT_DIFFICULTY_MIX
 
 
 def _normalize_subject_key(subject_name: str) -> str:
@@ -130,7 +144,7 @@ def build_chapter_difficulty_contract(
 def build_global_difficulty_hint(spec_data: Dict[str, Any]) -> str:
     """Describe the fallback difficulty proportions used to derive subject quotas."""
     fallback_mix = _parse_difficulty_mix(
-        spec_data.get("difficulty_mix", "easy:0.2,medium:0.5,hard:0.3")
+        spec_data.get("difficulty_mix", DEFAULT_DIFFICULTY_MIX)
     )
     return prompt_fragment(
         "shared/assessment/runtime_fragments.md",
@@ -148,7 +162,7 @@ def build_subject_difficulty_contract(
     """Build explicit per-subject difficulty quotas for AI paper generation."""
     difficulty_by_subject = spec_data.get("difficulty_by_subject") or {}
     fallback_mix = _parse_difficulty_mix(
-        spec_data.get("difficulty_mix", "easy:0.2,medium:0.5,hard:0.3")
+        spec_data.get("difficulty_mix", DEFAULT_DIFFICULTY_MIX)
     )
 
     lines = [

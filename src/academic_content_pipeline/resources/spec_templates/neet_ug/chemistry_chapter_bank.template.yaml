@@ -1,5 +1,6 @@
 exam_name: NEET UG
 paper_title: NEET UG Chemistry Chapter Question Bank
+difficulty_mix: "easy:0.2,medium:0.63,hard:0.17"
 total_questions: 120
 question_types:
   mode: adaptive

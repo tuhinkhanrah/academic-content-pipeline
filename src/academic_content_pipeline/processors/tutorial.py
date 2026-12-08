@@ -133,6 +133,7 @@ class TutorialGenerator:
         generate_pdf: bool = False,
         review_tutorial: bool = False,
         fix_tutorial: bool = False,
+        skip_html_mathjax_validation: bool = False,
     ):
         self.communicator = communicator
         self.ocr_engine = ocr_engine
@@ -147,6 +148,12 @@ class TutorialGenerator:
         self.generate_pdf = generate_pdf
         self.review_tutorial = review_tutorial or fix_tutorial
         self.fix_tutorial = fix_tutorial
+        self.skip_html_mathjax_validation = skip_html_mathjax_validation
+        if self.skip_html_mathjax_validation and self.pdf_engine == "html":
+            logger.warning(
+                "Tutorial MathJax translated-text validation and automatic math repair are disabled; "
+                "review equations manually before publication."
+            )
         if self.fix_tutorial and self.pdf_engine != "html":
             raise ValueError("Automated tutorial correction requires the HTML engine.")
         if not self.generate_pdf and self.pdf_engine != "html":
@@ -447,7 +454,8 @@ class TutorialGenerator:
         if check_original:
             try:
                 validate_html_document(draft)
-                validate_tutorial_math_html(draft)
+                if not self.skip_html_mathjax_validation:
+                    validate_tutorial_math_html(draft)
                 if items is not None:
                     validate_syllabus_html(draft, items, self.languages)
             except ValueError as exc:
@@ -474,7 +482,8 @@ class TutorialGenerator:
             session_started = False
             session_has_draft = False
             validate_html_document(current)
-            validate_tutorial_math_html(current)
+            if not self.skip_html_mathjax_validation:
+                validate_tutorial_math_html(current)
             if items is not None:
                 validate_syllabus_html(current, items, self.languages)
                 if original_is_valid:
@@ -492,7 +501,8 @@ class TutorialGenerator:
             )
             session_started = True
             validate_html_document(corrected)
-            validate_tutorial_math_html(corrected)
+            if not self.skip_html_mathjax_validation:
+                validate_tutorial_math_html(corrected)
             if items is not None:
                 validate_syllabus_html(corrected, items, self.languages)
                 if original_is_valid:
@@ -616,7 +626,7 @@ class TutorialGenerator:
                 raise ValueError("Tutorial resume draft or review report is invalid or has changed.")
             resume = (resumed_draft, findings)
         corrected = self._review_and_fix(
-            draft, source, images, items, temp_dir / "reviews", html_path.stem, check_original=True,
+            draft, source, images, items, temp_dir / ".reviews", html_path.stem, check_original=True,
             resume=resume, checkpoint_context=checkpoint_context,
         )
         if input_file.read_bytes() != source_bytes or html_path.read_bytes() != original_bytes:
@@ -794,7 +804,8 @@ class TutorialGenerator:
             try:
                 if self.fix_tutorial:
                     validate_html_document(raw_output)
-                validate_tutorial_math_html(raw_output)
+                if not self.skip_html_mathjax_validation:
+                    validate_tutorial_math_html(raw_output)
                 if items is not None:
                     validate_syllabus_html(raw_output, items, self.languages)
             except ValueError as exc:
@@ -823,7 +834,7 @@ class TutorialGenerator:
                     raise ValueError(f"{exc} Response saved to {failed_path}") from exc
 
         if self.review_tutorial:
-            review_dir = prompt_dir.parent / "reviews"
+            review_dir = prompt_dir.parent / ".reviews"
             if self.fix_tutorial:
                 raw_output = self._review_and_fix(
                     raw_output, markdown_text, batch_images, items, review_dir, generation_stem,

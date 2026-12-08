@@ -410,6 +410,12 @@ def _derived_templates(
                 },
                 "grading_profiles": subject_grading[subject_name],
             }
+            if exam["papers"]:
+                source_spec = paper_specs[
+                    (exam_id, exam["papers"][0]["id"])
+                ]
+                if source_spec.get("difficulty_mix") is not None:
+                    bank_spec["difficulty_mix"] = source_spec["difficulty_mix"]
             generated[
                 Path(exam_id) / f"{safe_subject}_chapter_bank.template.yaml"
             ] = bank_spec

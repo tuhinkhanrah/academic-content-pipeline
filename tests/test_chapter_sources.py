@@ -535,6 +535,8 @@ class ChapterSourceTests(unittest.TestCase):
             generator.renderer = SimpleNamespace(render_html=render)
             output = generator.process_file(source, root / "output")
             report_path = next((root / "output").rglob("*_tutorial_review_*.json"))
+            self.assertEqual(".reviews", report_path.parent.name)
+            self.assertEqual(".tmp", report_path.parent.parent.name)
             report = json.loads(report_path.read_text(encoding="utf-8"))
             self.assertEqual(report["findings"][0]["location"], "q1")
             self.assertEqual(report["draft_sha256"], hashlib.sha256(tutorial_html().encode()).hexdigest())
@@ -717,7 +719,7 @@ class ChapterSourceTests(unittest.TestCase):
             self.assertIn("beyond screen or A4 print margins", requests[0]["system_instruction"])
             self.assertIn("content stays within the available screen width and the A4 printable area",
                           requests[1]["system_instruction"])
-            drafts = list((root / ".tmp" / "reviews").glob("*_draft.html"))
+            drafts = list((root / ".tmp" / ".reviews").glob("*_draft.html"))
             self.assertIn(original, [path.read_text() for path in drafts])
 
             responses.append('{"findings":[]}')
@@ -852,12 +854,15 @@ class ChapterSourceTests(unittest.TestCase):
             generator = TutorialGenerator(communicator=SimpleNamespace(generate=generate), fix_tutorial=True)
             with self.assertRaisesRegex(ValueError, "findings unchanged"):
                 generator.fix_existing_html(source, html)
-            checkpoints = list((root / ".tmp" / "reviews").glob("*.resume.json"))
+            checkpoints = list((root / ".tmp" / ".reviews").glob("*.resume.json"))
             checkpoint = next(
                 path for path in checkpoints
                 if json.loads((path.parent / json.loads(path.read_text())["report"]).read_text())["draft_sha256"]
                 == hashlib.sha256(first.encode()).hexdigest()
             )
+            legacy_dir = root / ".tmp" / "reviews"
+            checkpoint.parent.rename(legacy_dir)
+            checkpoint = legacy_dir / checkpoint.name
             self.assertEqual(html.read_text(), original)
             source.write_text(SYLLABUS + "\n# changed\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "does not match"):
@@ -885,6 +890,7 @@ class ChapterSourceTests(unittest.TestCase):
             draft_path.write_text(first, encoding="utf-8")
             responses.extend([json.dumps({"edits": [{"old": q0_first, "new": q0_second}]}), '{"findings":[]}'])
             generator.fix_existing_html(source, html, resume_review=checkpoint)
+            self.assertTrue(list((root / ".tmp" / ".reviews").glob("*_tutorial_review_*.json")))
             self.assertEqual(html.read_text(), second)
             self.assertEqual(len(requests), 5)
             self.assertTrue(requests[3]["reset_session"])
@@ -940,6 +946,60 @@ class ChapterSourceTests(unittest.TestCase):
                                 for request in requests))
             self.assertEqual(len(list((root / "output").rglob("*_tutorial_math_repair_*.html"))), 1)
             self.assertEqual(len(list((root / "output").rglob("*_tutorial_math_original_*.html"))), 1)
+
+    def test_skip_math_validation_preserves_other_generation_checks(self):
+        from academic_content_pipeline.content_processors import TutorialGenerator
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "chapter.yaml"
+            source.write_text(SYLLABUS, encoding="utf-8")
+            math = r"\(\text{मोलर द्रव्यमान}\)"
+            valid_html = tutorial_html().replace("Concept", f"Concept {math}", 1)
+            responses = [valid_html, valid_html.replace('data-tutorial-part="answer"', "")]
+            requests = []
+
+            def generate(**kwargs):
+                requests.append(kwargs)
+                return responses.pop(0)
+
+            generator = TutorialGenerator(
+                communicator=SimpleNamespace(generate=generate),
+                skip_html_mathjax_validation=True,
+            )
+            rendered = []
+            generator.renderer = SimpleNamespace(
+                render_html=lambda result, directory, stem, *args, **kwargs:
+                    rendered.append(result) or directory / f"{stem}.html",
+            )
+            generator.process_file(source, root / "output")
+            self.assertEqual(rendered, [valid_html])
+            self.assertEqual(len(requests), 1)
+            with self.assertRaisesRegex(ValueError, "Missing answer"):
+                generator.process_file(source, root / "output")
+            self.assertEqual(len(requests), 2)
+
+    def test_skip_math_validation_during_review_and_correction(self):
+        from academic_content_pipeline.content_processors import TutorialGenerator
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            original = tutorial_html().replace("Concept", r"Concept \(\text{मोल}\)", 1)
+            corrected = original.replace("Reasoning", "Corrected reasoning", 1)
+            finding = {"severity": "blocking", "location": "q0", "issue": "wrong reasoning"}
+            generator = TutorialGenerator(
+                communicator=SimpleNamespace(), fix_tutorial=True,
+                skip_html_mathjax_validation=True,
+            )
+            for resume in (None, (original, [finding])):
+                with self.subTest(resume=resume is not None), \
+                     patch.object(generator, "_review_draft", side_effect=[([finding], root / "report.json"), ([], root / "clean.json")] if resume is None else [([], root / "clean.json")]), \
+                     patch.object(generator, "_fix_reviewed_tutorial", return_value=(corrected, [])):
+                    result = generator._review_and_fix(
+                        original, "source", [], None, root, "tutorial",
+                        check_original=True, resume=resume,
+                    )
+                self.assertEqual(result, corrected)
 
     def test_syllabus_tutorial_prompt_and_audit_are_applied_before_rendering(self):
         from academic_content_pipeline.content_processors import TutorialGenerator

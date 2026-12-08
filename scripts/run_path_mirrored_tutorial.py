@@ -148,6 +148,7 @@ def command_for_input(
     review_tutorial: bool = False,
     fix_tutorial: bool = False,
     existing_html: Path | None = None,
+    skip_html_mathjax_validation: bool = False,
 ) -> List[str]:
     if render_pdf:
         command = [
@@ -208,6 +209,8 @@ def command_for_input(
         command.append("--review-tutorial")
     if fix_tutorial:
         command.append("--fix-tutorial")
+    if skip_html_mathjax_validation:
+        command.append("--skip-html-mathjax-validation")
     if existing_html is not None:
         command.extend(["--fix-existing-html", str(existing_html)])
     if disable_ocr_cache and input_path.suffix.lower() == ".pdf":
@@ -285,6 +288,11 @@ def main(argv: List[str] | None = None) -> int:
         "--fix-existing-tutorial",
         action="store_true",
         help="Review and correct matching existing HTML files using their mirrored chapter sources.",
+    )
+    parser.add_argument(
+        "--skip-html-mathjax-validation",
+        action="store_true",
+        help="Skip translated-text MathJax validation and automatic math repair for tutorial HTML.",
     )
     parser.add_argument("--disable-ocr-cache", action="store_true", help="Force fresh Mistral OCR for PDF inputs.")
     parser.add_argument("--verbose", action="store_true", help="Print per-file inferred metadata.")
@@ -372,6 +380,7 @@ def main(argv: List[str] | None = None) -> int:
             review_tutorial=args.review_tutorial,
             fix_tutorial=args.fix_tutorial,
             existing_html=existing_tutorial if args.fix_existing_tutorial else None,
+            skip_html_mathjax_validation=args.skip_html_mathjax_validation,
         )
         if args.dry_run:
             print(subprocess.list2cmdline(command))

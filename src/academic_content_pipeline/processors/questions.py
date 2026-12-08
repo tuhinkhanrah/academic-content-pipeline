@@ -24,7 +24,7 @@ from ..resource_paths import resource_path
 from ..pipeline_utils import assemble_prompt_files, fix_and_inject_moodle_xml, unique_image_items
 from ..prompt_sections import prompt_fragment
 from .shared import (
-    build_generated_output_stem, build_paper_metadata, load_yaml_or_json_file,
+    build_generated_output_stem, build_paper_metadata, instruction_profile_with_duration, load_yaml_or_json_file,
     resolve_output_layout,
 )
 from .question_types import (
@@ -34,6 +34,7 @@ from .question_types import (
 from .question_requests import QuestionRequestSession
 from .question_types_workflow import _SeparateTypeRun, is_valid_moodle_xml_question_file
 from .paper import PaperGenerator
+from .difficulty import resolve_difficulty_mix
 
 PROMPTS_DIR = Path("prompts")
 logger = logging.getLogger("academic_content_pipeline")
@@ -77,7 +78,7 @@ class QuestionGenerator:
         languages: Optional[List[str]] = None,
         standards: str = "General",
         tags: str = "",
-        difficulty_mix: str = "easy:0.2,medium:0.5,hard:0.3",
+        difficulty_mix: Optional[str] = None,
         num_questions: int = 5,
         output_format: str = "xml",
         pdf_engine: str = "html",
@@ -326,11 +327,14 @@ class QuestionGenerator:
                 spec_subjects,
                 self.exam_duration_minutes,
             )
-            if paper_spec.get("instruction_profile"):
-                rules_dict["instruction_profile"] = paper_spec["instruction_profile"]
+            profile = instruction_profile_with_duration(
+                paper_spec.get("instruction_profile") or {}, self.exam_duration_minutes
+            )
+            if profile:
+                rules_dict["instruction_profile"] = profile
                 rules_dict["instruction_file"] = None
             if chapter_grading is not None:
-                profile = dict(paper_spec.get("instruction_profile") or {})
+                profile = dict(profile)
                 key = "generation_instructions" if "generation_instructions" in profile else "global_instructions"
                 profile[key] = [
                     *profile.get(key, []),
@@ -338,7 +342,7 @@ class QuestionGenerator:
                 ]
                 rules_dict["instruction_profile"] = profile
             elif self.output_format.lower() == "pdf" and paper_spec.get("grading_profiles"):
-                profile = dict(paper_spec.get("instruction_profile") or {})
+                profile = dict(profile)
                 key = "generation_instructions" if "generation_instructions" in profile else "global_instructions"
                 profile[key] = [
                     *profile.get(key, []),
@@ -381,10 +385,10 @@ class QuestionGenerator:
                     generation_question_count=f'{generation_question_count}',
                 )
             )
-        effective_difficulty_mix = (
-            str(paper_spec["difficulty_mix"])
-            if paper_spec.get("difficulty_mix") and self.difficulty_mix == "easy:0.2,medium:0.5,hard:0.3"
-            else self.difficulty_mix
+        spec_difficulty_mix = paper_spec.get("difficulty_mix")
+        effective_difficulty_mix = resolve_difficulty_mix(
+            self.difficulty_mix,
+            str(spec_difficulty_mix) if spec_difficulty_mix is not None else None,
         )
         question_type_contract = build_question_type_contract(
             paper_spec,

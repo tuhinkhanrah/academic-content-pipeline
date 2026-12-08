@@ -1,11 +1,13 @@
 import unittest
 import tempfile
 import re
+import argparse
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from academic_content_pipeline.content_processors import (
     _validate_chapter_grading_support,
+    DEFAULT_DIFFICULTY_MIX,
     build_chapter_difficulty_contract,
     build_chapter_difficulty_hint,
     build_global_difficulty_hint,
@@ -14,6 +16,7 @@ from academic_content_pipeline.content_processors import (
     build_question_type_contract,
     parse_adaptive_question_type_plan,
     resolve_adaptive_question_type_profile,
+    resolve_difficulty_mix,
 )
 from academic_content_pipeline.grading_rules import grading_rule, validate_single_choice_xml
 from academic_content_pipeline.assessment_grading import finalize_generated_grading, grading_policies
@@ -26,6 +29,8 @@ from academic_content_pipeline.template_tools import (
     validate_exam_templates,
 )
 from academic_content_pipeline.pipeline_utils import format_instruction_profile
+from academic_content_pipeline.unified_pipeline import add_task_subparsers
+from academic_content_pipeline.processors.shared import instruction_profile_with_duration
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
@@ -47,6 +52,26 @@ QUESTION_TYPES_PATH = (
 
 
 class ExamPaperTemplateTests(unittest.TestCase):
+    def test_full_paper_templates_record_per_paper_durations(self):
+        for exam, paper, minutes in (
+            ("neet_ug", "neet_ug", 180), ("jee_main", "jee_main", 180),
+            ("jee_advanced", "paper1", 180), ("jee_advanced", "paper2", 180),
+            ("wbjee", "mathematics", 120), ("wbjee", "physics_chemistry", 120),
+        ):
+            with self.subTest(exam=exam, paper=paper):
+                spec = _read_spec(TEMPLATE_ROOT / exam / f"{paper}.template.yaml")
+                self.assertEqual(minutes, spec["duration_minutes"])
+                self.assertEqual(minutes, spec["instruction_profile"]["exam"]["duration_minutes"])
+                metadata = build_paper_metadata(spec, spec["subjects"], None)
+                self.assertEqual(minutes, metadata["duration_minutes"])
+
+    def test_explicit_duration_keeps_instruction_profile_consistent(self):
+        spec = _read_spec(TEMPLATE_ROOT / "jee_advanced" / "paper2.template.yaml")
+        profile = instruction_profile_with_duration(spec["instruction_profile"], 195)
+        self.assertEqual(195, profile["exam"]["duration_minutes"])
+        self.assertEqual(180, spec["instruction_profile"]["exam"]["duration_minutes"])
+        self.assertEqual(195, build_paper_metadata(spec, spec["subjects"], 195)["duration_minutes"])
+
     def test_all_six_exam_papers_finalize_their_section_policies_and_counts(self):
         for exam, paper in (
             ("neet_ug", "neet_ug"), ("jee_main", "jee_main"),
@@ -406,6 +431,21 @@ class ExamPaperTemplateTests(unittest.TestCase):
         )
         self.assertIn("supports fewer than 14 questions", target_contract)
 
+    def test_difficulty_mix_precedence_is_cli_then_spec_then_fallback(self):
+        self.assertEqual(resolve_difficulty_mix(None, None), DEFAULT_DIFFICULTY_MIX)
+        self.assertEqual(resolve_difficulty_mix("", "easy:0,medium:0.53,hard:0.47"), "")
+        self.assertEqual(
+            resolve_difficulty_mix(None, "easy:0,medium:0.53,hard:0.47"),
+            "easy:0,medium:0.53,hard:0.47",
+        )
+        self.assertEqual(
+            resolve_difficulty_mix(
+                "easy:0.1,medium:0.66,hard:0.24",
+                "easy:0.2,medium:0.63,hard:0.17",
+            ),
+            "easy:0.1,medium:0.66,hard:0.24",
+        )
+
     def test_template_generation_and_validator_round_trip(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             output_dir = Path(temporary_directory) / "templates"
@@ -414,11 +454,25 @@ class ExamPaperTemplateTests(unittest.TestCase):
                 output_dir=output_dir,
             )
             self.assertEqual(len(generated), 22)
-            for exam in ("jee_main", "jee_advanced", "wbjee"):
-                for subject in ("mathematics", "physics", "chemistry"):
+            expected_difficulty_mixes = {
+                "jee_main": "easy:0.2,medium:0.5,hard:0.3",
+                "jee_advanced": "easy:0,medium:0.53,hard:0.47",
+                "wbjee": "easy:0.1,medium:0.66,hard:0.24",
+                "neet_ug": "easy:0.2,medium:0.63,hard:0.17",
+            }
+            subjects_by_exam = {
+                "jee_main": ("mathematics", "physics", "chemistry"),
+                "jee_advanced": ("mathematics", "physics", "chemistry"),
+                "wbjee": ("mathematics", "physics", "chemistry"),
+                "neet_ug": ("biology", "physics", "chemistry"),
+            }
+            for exam, difficulty_mix in expected_difficulty_mixes.items():
+                for subject in subjects_by_exam[exam]:
                     bank = _read_spec(output_dir / exam / f"{subject}_chapter_bank.template.yaml")
                     types = {entry["type"] for entry in bank["question_types"]["types"]}
-                    self.assertTrue({f"statement-based-{count}" for count in (4, 5, 6)} <= types)
+                    if exam != "neet_ug":
+                        self.assertTrue({f"statement-based-{count}" for count in (4, 5, 6)} <= types)
+                    self.assertEqual(bank["difficulty_mix"], difficulty_mix)
             self.assertEqual(
                 validate_exam_templates(
                     manifest_path=DEFAULT_MANIFEST_PATH,
@@ -449,6 +503,27 @@ class ExamPaperTemplateTests(unittest.TestCase):
                 template_dir=output_dir,
             )
             self.assertTrue(any("biology_chapter_bank" in error for error in errors))
+
+    def test_difficulty_mix_cli_defaults_to_spec_and_accepts_explicit_override(self):
+        parser = argparse.ArgumentParser()
+        top = parser.add_subparsers(dest="top_command", required=True)
+        agent = top.add_parser("agent")
+        tasks = agent.add_subparsers(dest="task", required=True)
+        add_task_subparsers(tasks)
+
+        args = parser.parse_args([
+            "agent", "generate-questions", "--input-file", "chapter.yaml",
+        ])
+        self.assertIsNone(args.difficulty_mix)
+        args = parser.parse_args([
+            "agent", "generate-questions", "--input-file", "chapter.yaml",
+            "--difficulty-mix", "easy:0,medium:0.53,hard:0.47",
+        ])
+        self.assertEqual(args.difficulty_mix, "easy:0,medium:0.53,hard:0.47")
+        args = parser.parse_args([
+            "agent", "generate-paper", "--spec", "exam.yaml",
+        ])
+        self.assertIsNone(args.difficulty_mix)
 
     def test_all_subject_chapter_bank_templates_match_exam_rules(self):
         banks = {

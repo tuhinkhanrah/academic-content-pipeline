@@ -312,7 +312,7 @@ def add_task_subparsers(subparser_dest: Any) -> None:
         default=40,
         help="Maximum questions generated per question-type request when splitting is enabled.",
     )
-    p_chap.add_argument("--difficulty-mix", default="easy:0.2,medium:0.5,hard:0.3", help="Difficulty ratio breakdown for generated questions.")
+    p_chap.add_argument("--difficulty-mix", default=None, help="Override the spec difficulty ratio breakdown.")
     p_chap.add_argument("--page-range", type=int, nargs=2, metavar=("START", "END"), help="Page range for chapter PDF.")
     p_chap.add_argument(
         "--translate-to",
@@ -371,6 +371,11 @@ def add_task_subparsers(subparser_dest: Any) -> None:
         help="Agent HTML generation: review and correct up to three times before rendering.",
     )
     p_tutorial.add_argument(
+        "--skip-html-mathjax-validation",
+        action="store_true",
+        help="Skip translated-text MathJax validation and automatic math repair for tutorial HTML.",
+    )
+    p_tutorial.add_argument(
         "--fix-existing-html", type=Path, default=None, metavar="HTML",
         help="Review and correct this existing HTML using --input-file as its chapter source.",
     )
@@ -392,7 +397,7 @@ def add_task_subparsers(subparser_dest: Any) -> None:
     p_syl.add_argument("--reference-analysis-mode", choices=["batched", "full"], default="batched")
     p_syl.add_argument("--reference-analysis-model-name", default=None, help="Gemini model for reference analysis and chapter planning (defaults to --model-name).")
     p_syl.add_argument("--exam-duration-minutes", type=int, default=None, help="Exam duration in minutes for PDF output only.")
-    p_syl.add_argument("--difficulty-mix", default="easy:0.2,medium:0.5,hard:0.3", help="Difficulty ratio breakdown.")
+    p_syl.add_argument("--difficulty-mix", default=None, help="Override the spec difficulty ratio breakdown.")
     p_syl.add_argument("--num-tests", type=int, default=None, help="Generate this many test sets from the spec.")
     p_syl.add_argument(
         "--resume",
@@ -577,7 +582,7 @@ def main():
         default=40,
         help="Maximum questions generated per question-type request when splitting is enabled.",
     )
-    p_direct_chap.add_argument("--difficulty-mix", default="easy:0.2,medium:0.5,hard:0.3")
+    p_direct_chap.add_argument("--difficulty-mix", default=None, help="Override the spec difficulty ratio breakdown.")
     p_direct_chap.add_argument("--page-range", type=int, nargs=2, metavar=("START", "END"))
     p_direct_chap.add_argument(
         "--translate-to",
@@ -641,7 +646,7 @@ def main():
     p_direct_syl.add_argument("--reference-analysis-mode", choices=["batched", "full"], default="batched")
     p_direct_syl.add_argument("--reference-analysis-model-name", default=None, help="Gemini model for reference analysis and chapter planning (defaults to --model-name).")
     p_direct_syl.add_argument("--exam-duration-minutes", type=int, default=None)
-    p_direct_syl.add_argument("--difficulty-mix", default="easy:0.2,medium:0.5,hard:0.3")
+    p_direct_syl.add_argument("--difficulty-mix", default=None, help="Override the spec difficulty ratio breakdown.")
     p_direct_syl.add_argument("--num-tests", type=int, default=None, help="Generate this many test sets from the spec.")
     p_direct_syl.add_argument(
         "--resume",
@@ -1166,6 +1171,7 @@ def main():
                 generate_pdf=args.generate_pdf,
                 review_tutorial=args.review_tutorial,
                 fix_tutorial=args.fix_tutorial or bool(args.fix_existing_html),
+                skip_html_mathjax_validation=args.skip_html_mathjax_validation,
                 page_range=args.page_range,
                 tutorial_title=getattr(args, "title", None),
                 watermark_text=getattr(args, "watermark_text", ""),

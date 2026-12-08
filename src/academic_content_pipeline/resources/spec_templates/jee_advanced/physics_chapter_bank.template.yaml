@@ -1,5 +1,6 @@
 exam_name: JEE Advanced
 paper_title: JEE Advanced Physics Chapter Question Bank
+difficulty_mix: "easy:0,medium:0.53,hard:0.47"
 total_questions: 120
 question_types:
   mode: adaptive

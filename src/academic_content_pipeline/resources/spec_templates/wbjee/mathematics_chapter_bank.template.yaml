@@ -1,5 +1,6 @@
 exam_name: WBJEE
 paper_title: WBJEE Mathematics Chapter Question Bank
+difficulty_mix: "easy:0.1,medium:0.66,hard:0.24"
 total_questions: 120
 question_types:
   mode: adaptive
