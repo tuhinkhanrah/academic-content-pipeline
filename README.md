@@ -198,6 +198,83 @@ explicitly unmapped until separately mapped. No Exemplar source/XML files are
 copied or rewritten, and generated question types/grades remain authoritative.
 The course generator consumes these inventories as separate chapter quizzes.
 
+## Test-only syllabus proposal CLI
+
+`scripts/run_syllabus_proposal.py` creates a review-only chapter-mapping
+proposal from the selected target-year source records and the existing chapter
+inventory. It reads the canonical vault/chapter files but never writes to
+either repository. OCR artifacts are shared under `_cache/ocr/<pdf-sha256>/`;
+year-specific source references and proposals are grouped under
+`<output-root>/<target-year>/`. Every proposal is marked as a draft and is not
+a canonical `chapter-syllabus`.
+
+The workflow is:
+
+1. Select the exam syllabus as primary and the applicable board sources as
+   supporting inputs from the target YAML, filtered by subject.
+2. Read supplied OCR Markdown or download the recorded PDFs, verify recorded
+   hashes, and OCR PDFs with Mistral.
+3. If `--chapter-root` is supplied, read existing chapter IDs/topics as
+   candidates for comparison and structural recommendations. Without it, draft
+   a coherent chapter structure from the syllabus sources, splitting broad
+   official units when the primary syllabus supports distinct substantial
+   chapters rather than mechanically making one chapter per unit.
+4. Ask Gemini to cover primary requirements, using board sources only for
+   organization/cross-checking, validate every cited quote against its source
+   text, and report evidence-backed split/create/retitle suggestions.
+5. Save the prompt and raw Gemini response in the target year's hidden `.tmp/`
+   run directory. Write a validated, unapproved proposal and provenance under
+   `proposals/<exam>/<subject>/<run-id>/`. Structural suggestions are for human
+   consideration and are never applied by the runner.
+
+Run from the `academic-content-pipeline` repository:
+
+```bash
+python scripts/run_syllabus_proposal.py \
+  --vault-root ../academic-syllabus-vault \
+  --target ../academic-syllabus-vault/targets/2028.yaml \
+  --exam jee-main \
+  --subject physics \
+  --chapter-root ../competitive-exams-chapters \
+  --output-root ../academic-syllabus-vault-test-output
+```
+
+| Option | Purpose | Default |
+|---|---|---|
+| `--vault-root PATH` | Vault root containing source records and the target manifest. | Required |
+| `--target PATH` | Target-year YAML file inside the vault. | Required |
+| `--exam EXAM` | Exam key: `neet-ug`, `jee-advanced`, `jee-main`, or `wbjee`. The exam source is primary; supporting sources follow the documented board mapping. | Required |
+| `--subject SUBJECT` | Subject key: `physics`, `chemistry`, `biology`, or `mathematics`. Selects matching listed source records. | Required |
+| `--chapter-root PATH` | Optional existing chapter repository root. When supplied, its chapter IDs/topics are read-only candidates for mapping and split recommendations. Omit to propose chapter groupings from syllabus sources alone. | None |
+| `--chapter-granularity {minimum,balanced,maximum}` | Prefer broader, conventional, or the finest meaningful chapter boundaries; syllabus coverage and detail remain unchanged. | Existing guidance |
+| `--output-root PATH` | Organized output root for shared OCR caches and year-specific proposal runs. Must not overlap the vault or chapter repository, and must be outside Git worktrees. | Required |
+| `--source-markdown SOURCE_ID=PATH` | Use supplied Markdown for a selected source instead of downloading and OCRing its PDF. The Markdown is cached by content hash. | None |
+| `--prepare-only` | Prepare source materials and save the prompt and run manifest without calling Gemini. Downloads/OCRs only when there is no Markdown override or reusable OCR cache. | False |
+| `--refresh-ocr` | Ignore reusable local OCR and force fresh PDF OCR. Mistral still skips upload when the PDF's SHA-256 is already stored remotely. Supplied `--source-markdown` overrides take precedence. | False |
+| `--model-name NAME` | Gemini model used to generate the proposal. Requires `GEMINI_API_KEY` unless `--prepare-only` is set. | `gemini-flash-latest` |
+| `--ocr-model NAME` | Mistral OCR model used for source PDFs without Markdown overrides or reusable OCR. Requires `MISTRAL_API_KEY` when OCR is needed. | `MISTRAL_OCR_MODEL`, otherwise `mistral-ocr-latest` |
+
+Reference sources may be used for testing even when the target has no approved
+sources. The run manifest records their reference-only status and source
+hashes. The proposal is always unapproved and requires human verification;
+see [the test workflow](docs/syllabus-proposal-testing.md) for staging details.
+Matching OCR Markdown, PDFs, and images are reused from the shared hash-keyed
+cache. New PDF files use the first source ID as their filename; old caches
+containing `source.pdf` remain usable without being renamed. Existing flat `test-*` runs are checked and imported into that cache
+when their hashes and provenance match. Mistral also checks for an existing
+remote file by its PDF hash before uploading. The run manifest records cache
+paths and reuse per source.
+The static system instructions live in
+[`prompts/commands/syllabus-proposal/system.md`](prompts/commands/syllabus-proposal/system.md).
+Each run saves `prompt.md`, `system-prompt.md`, and `ai-response.raw.txt` under
+`<target-year>/.tmp/<run-id>/`. The raw response is saved before validation and
+retained if validation fails. A failed validation triggers one additional Gemini
+request with validation feedback; the retry prompt and response are saved
+separately, and the manifest records each attempt and its result. If the retry
+also fails, the run remains `validation-failed`.
+Progress is logged to stderr, including source reuse, OCR, AI attempts, validation
+retries, and output paths; the final run path is printed to stdout.
+
 ## Communication modes
 
 The mode determines how the pipeline sends requests to an AI provider.
@@ -222,6 +299,24 @@ python -m academic_content_pipeline.unified_pipeline extract --mode agent --inpu
 ```
 
 Mode-first syntax supports `context`, `agent`, `remote`, and `batch`. Task-first syntax is available for `extract`, `generate-questions`, `generate-paper`, `generate-tutorial`, and `translate-artifacts`.
+
+### Opt-in prompt-only resume and cache reuse
+
+The resumable commands and path-mirrored wrappers accept `--allow-prompt-changes`.
+It is disabled by default. When enabled with `--resume` (or when a command
+reuses an intermediate cache), saved results may be reused across a prompt
+fingerprint change only when the command can independently verify that every
+other recorded request input is unchanged. Source PDFs/chapter text, grading
+contracts and answer keys, batch plans, adaptive allocations, target language,
+and output-integrity checks remain strict. Cache entries without enough
+component provenance are regenerated rather than trusted.
+
+Completed outputs and saved AI responses are not rewritten to claim they used
+the current prompt. Checkpoints and cache metadata retain the original prompt
+fingerprints and append timestamped old/new prompt mappings; new responses
+record their own prompt fingerprints. A resumed run can therefore explicitly
+contain results produced under more than one prompt version. This option does
+not bypass offline regrading guards or permit source, scoring, or plan changes.
 
 ## Unified CLI commands
 
@@ -255,6 +350,7 @@ NEET outputs can remain in their current repository until a separate migration.
 | `--instruction-page INDEX` | Set the 1-based front instruction page index. | `1` |
 | `--instruction-page-model-name NAME` | Gemini model used to classify the instruction page; defaults to `--model-name`. | `--model-name` |
 | `--resume` | Resume from validated per-batch checkpoints. | False |
+| `--allow-prompt-changes` | Opt in to proven prompt-only checkpoint reuse; records mixed-response provenance. | False |
 | `--verify-online` | Verify extracted answers online. | False |
 | `--grading-profile PATH` | Apply PDF-specific structured scoring, with either a reviewed key or explicitly unreviewed answers. Requires `--input-file`. | None |
 | `--use-grading-profile` | Generate/reuse a Markdown marking profile and propose unreviewed XML grading from its scoped rules. | False |
@@ -461,6 +557,7 @@ Specify exactly one source: `--input-file` or `--input-dir`.
 | `--exam-duration-minutes MINUTES` | Exam duration for PDF output. | None |
 | `--translate-to LANGUAGES` | After generation, create English-master bilingual artifacts for comma-separated non-English languages. | None |
 | `--repair-invalid-xml` | Attempt AI syntax repair for malformed generation responses. | False |
+| `--allow-prompt-changes` | Opt in to prompt-only master/chunk cache reuse when source, scoring, and plan identities still match. | False |
 
 ### `generate-paper` / `generate-papers`
 
@@ -480,6 +577,7 @@ python -m academic_content_pipeline.unified_pipeline agent generate-paper \
 | `--category-year YYYY` | Use an exam/year/language Moodle category; requires XML output. | None |
 | `--num-tests COUNT` | Desired total number of test sets. | Spec default or None |
 | `--resume` | Resume a compatible batch checkpoint; creates a new run when no checkpoint exists. | False |
+| `--allow-prompt-changes` | Opt in to prompt-only checkpoint/reference-profile reuse; records old/new prompt provenance. | False |
 | `--max-paper-attempts COUNT` | Maximum new generation attempts for each unfinished paper per invocation. | `3` |
 | `--repair-invalid-xml` | Attempt AI syntax repair for malformed paper responses. | False |
 | `--difficulty-mix MIX` | Override the difficulty ratios from the spec. | Spec value, or generic fallback `easy:0.2,medium:0.5,hard:0.3` |
@@ -653,6 +751,7 @@ python -m academic_content_pipeline.unified_pipeline agent generate-tutorial \
 | `--skip-html-mathjax-validation` | Skip the translated-text MathJax check and automatic repair. | False |
 | `--fix-existing-html PATH` | Review and correct existing HTML against the chapter `--input-file`, without regeneration. | None |
 | `--resume-tutorial-review PATH` | Resume existing-HTML correction from a saved `.resume.json` checkpoint. | None |
+| `--allow-prompt-changes` | Opt in to prompt-only saved-review reuse; original review findings retain their prompt fingerprint. | False |
 | `--render-pdf` | Render existing HTML input to PDF beside the HTML; do not run AI generation. | False |
 
 `--render-pdf` requires `--pdf-engine html`, exactly one HTML input source, and cannot be combined with `--generate-pdf`, `--review-tutorial`, `--fix-tutorial`, or `--fix-existing-html`. Existing-HTML correction requires `agent` mode and cannot be combined with `--generate-pdf`.
@@ -676,6 +775,7 @@ Specify exactly one input: `--input-file` or `--input-dir`. The output directory
 | `--input-dir PATH` | Discover supported artifacts below a directory. | None |
 | `--translate-to LANGUAGES` | Required comma-separated non-English target languages. | None |
 | `--xml-chunk-size COUNT` | Questions sent to one AI request while translating Moodle XML. | `5` |
+| `--allow-prompt-changes` | Opt in to prompt-only translation-chunk cache reuse when the source XML and target still match. | False |
 
 ### `generate-templates`
 
@@ -746,6 +846,12 @@ These options are available to task subcommands.
 | `--footer-text TEXT` | Add repeating text to the footer of HTML-rendered PDFs. | Empty |
 
 Moodle XML tasks also use:
+
+Final Moodle XML artifacts are locally formatted with two-space indentation after
+post-processing and category insertion, before saving. Question boundaries and
+grading settings appear on separate lines; text/HTML, CDATA, embedded file payloads,
+mixed content, and `xml:space="preserve"` subtrees retain their contents.
+Existing saved artifacts are not automatically reformatted.
 
 | Option | Purpose | Default |
 |---|---|---|
@@ -846,6 +952,11 @@ raw responses are retained. If the paper has no scheme, the generic fallback
 is `correct +1, incorrect 0, unanswered 0`; override it with `--default-scheme`.
 This is a configurable fallback, not an official exam rule.
 Unknown scopes remain flagged for review, not silently defaulted.
+The analysis treats an unsigned `Wrong Marks : 1` as a one-mark deduction
+(`incorrect -1`) and preserves the original wording as evidence. It does not
+infer the response format or unanswered score from that field. Those still need
+paper evidence or a matching reviewed policy; otherwise grading remains
+unsupported.
 
 `--force` reruns extraction but reuses a matching profile.
 `--force-grading-profile` regenerates only the profile; if extracted output
@@ -891,6 +1002,12 @@ source hashes match, so prompt changes alone do not regenerate them. Use
 `--force-grading-profile` and, when output already exists, `--force` to
 regenerate and re-extract after reviewing the source.
 
+Previously offline-regraded checkpoints cannot be resumed or used for page
+replacement under their original grading configuration. Use a new output
+directory, or back up and force a fresh extraction instead. If an offline
+repair was interrupted, restore the affected files from its backup before
+continuing.
+
 | Option | Purpose | Default |
 |---|---|---|
 | `--source-root PATH` | Required root containing source PDFs. | None |
@@ -916,14 +1033,14 @@ regenerate and re-extract after reviewing the source.
 | `--force` | Re-run extraction when target XML exists. | False |
 | `--repair-invalid-xml` | Attempt AI syntax repair of malformed responses. | False |
 | `--resume` | Resume per-PDF batch checkpoints. | False |
-| `--repair` | Rebuild completed XML and checkpoints offline from saved responses. | False |
-| `--repair-backup-root PATH` | Required new separate directory for pre-repair backups. | None |
 | `--replace-pages START END` | Re-extract and replace saved batches for an inclusive page range. | None |
 | `--disable-ocr-cache` | Disable local OCR cache. | False |
 | `--rebuild-combined-xml` | Rebuild hierarchical combined Moodle XML after successful extraction. | False |
 | `--verbose` | Print per-file metadata. | False |
 
-`--repair` cannot be combined with `--resume`, `--force`, or `--replace-pages`. Combined Moodle XML is not rebuilt unless `--rebuild-combined-xml` is supplied. To rebuild later, run:
+Combined Moodle XML is not rebuilt unless `--rebuild-combined-xml` is supplied. To rebuild later, run:
+
+Combined XML is also locally formatted before saving, without rewriting its source XML files.
 
 ```bash
 python scripts/rebuild_combined_moodle_xml.py \

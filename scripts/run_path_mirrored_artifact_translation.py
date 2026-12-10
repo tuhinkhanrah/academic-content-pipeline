@@ -70,6 +70,7 @@ def command_for_input(
     force: bool,
     bucket_name: str | None,
     xml_chunk_size: int,
+    allow_prompt_changes: bool = False,
 ) -> List[str]:
     command = [
         sys.executable,
@@ -90,6 +91,8 @@ def command_for_input(
         command.extend(["--model-name", model_name])
     if force:
         command.append("--force")
+    if allow_prompt_changes:
+        command.append("--allow-prompt-changes")
     if mode == "remote":
         bucket_name = bucket_name or os.environ.get("GCS_BUCKET_NAME")
         if bucket_name:
@@ -180,6 +183,11 @@ def main(argv: List[str] | None = None) -> int:
     )
     parser.add_argument("--dry-run", action="store_true", help="Print commands without executing them.")
     parser.add_argument("--force", action="store_true", help="Regenerate existing translations.")
+    parser.add_argument(
+        "--allow-prompt-changes",
+        action="store_true",
+        help="Opt in to prompt-only XML chunk-cache reuse and record mixed prompt provenance.",
+    )
     args = parser.parse_args(argv)
 
     if args.xml_chunk_size < 1:
@@ -267,6 +275,7 @@ def main(argv: List[str] | None = None) -> int:
                 force=args.force,
                 bucket_name=args.bucket_name,
                 xml_chunk_size=args.xml_chunk_size,
+                allow_prompt_changes=args.allow_prompt_changes,
             )
             if args.dry_run:
                 print(subprocess.list2cmdline(command))

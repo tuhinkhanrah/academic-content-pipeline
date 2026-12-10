@@ -594,6 +594,7 @@ def command_for_input(
     split_large_question_types: bool = False,
     question_type_chunk_size: int = 40,
     repair_invalid_xml: bool = False,
+    allow_prompt_changes: bool = False,
 ) -> List[str]:
     output_dir.mkdir(parents=True, exist_ok=True)
     command = [
@@ -655,6 +656,8 @@ def command_for_input(
         command.append("--force")
     if repair_invalid_xml:
         command.append("--repair-invalid-xml")
+    if allow_prompt_changes:
+        command.append("--allow-prompt-changes")
     if watermark_text and output_format == "pdf":
         command.extend(["--watermark-text", watermark_text])
     if header_text and output_format == "pdf":
@@ -753,6 +756,11 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument("--footer-text", default="", help="Optional repeating footer on HTML-rendered PDFs.")
     parser.add_argument("--dry-run", action="store_true", help="Print commands without running them.")
     parser.add_argument("--force", action="store_true", help="Generate even if a matching output already exists.")
+    parser.add_argument(
+        "--allow-prompt-changes",
+        action="store_true",
+        help="Opt in to prompt-only cache reuse and record mixed prompt provenance.",
+    )
     parser.add_argument("--repair-invalid-xml", action="store_true", help="Attempt AI syntax repair of malformed XML.")
     parser.add_argument(
         "--rebuild-combined-xml",
@@ -1132,6 +1140,7 @@ def main(argv: List[str] | None = None) -> int:
             top_category=args.top_category if args.output_format == "xml" else None,
             source_root=source_root,
             repair_invalid_xml=args.repair_invalid_xml,
+            allow_prompt_changes=args.allow_prompt_changes,
         )
         if output_dir == chapter_output_dir:
             command.append("--output-dir-is-work-dir")

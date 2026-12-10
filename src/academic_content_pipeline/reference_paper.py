@@ -18,6 +18,10 @@ from PIL import Image, UnidentifiedImageError
 
 from .ai_communicators import ImageAttachment, MultimodalBatch
 from .prompt_sections import PROMPT_ROOT, prompt_fingerprints, prompt_fragment
+from .prompt_change_provenance import (
+    prompt_change_event,
+    prompt_only_configuration_change,
+)
 
 logger = logging.getLogger("academic_content_pipeline")
 _IMAGE_LINK = re.compile(r"!\[[^\]]*\]\(([^)]+)\)")
@@ -244,6 +248,7 @@ def prepare_reference(
     staging_dir: Path, cache_path: Path, chapter_titles: dict[str, list[str]] | None = None,
     *, analysis_mode: str = "batched",
     purpose_label: str | None = None,
+    allow_prompt_changes: bool = False,
 ) -> dict[str, Any]:
     """Analyze the paper once and reuse a validated profile for unchanged inputs."""
     path = Path(path).expanduser().resolve()
@@ -265,6 +270,7 @@ def prepare_reference(
     }
     cached: Any = None
     identity_matches = False
+    prompt_only_change = False
     if cache_path.is_file():
         try:
             cached = json.loads(cache_path.read_text(encoding="utf-8"))
@@ -274,15 +280,29 @@ def prepare_reference(
         if isinstance(saved_identity, dict):
             saved_comparable = dict(saved_identity)
             current_comparable = dict(identity)
+            legacy_prompt = "prompt_sha256" not in saved_identity
+            active_prompts = cached.get("active_prompt_sha256")
+            if isinstance(active_prompts, dict) and not legacy_prompt:
+                saved_comparable["prompt_sha256"] = active_prompts
             for value in (saved_comparable, current_comparable):
                 if "analysis_communicator" in value:
                     value["analysis_communicator"] = analysis_communicator_for_comparison(
                         value["analysis_communicator"]
                     )
-            legacy_prompt = "prompt_sha256" not in saved_comparable
             if legacy_prompt:
                 current_comparable.pop("prompt_sha256")
             identity_matches = saved_comparable == current_comparable
+            prompt_only_change = bool(
+                not identity_matches
+                and allow_prompt_changes
+                and saved_identity.get("analysis_communicator")
+                == identity.get("analysis_communicator")
+                and prompt_only_configuration_change(
+                    saved_comparable,
+                    current_comparable,
+                )
+            )
+            identity_matches = identity_matches or prompt_only_change
             if identity_matches and legacy_prompt:
                 logger.warning(
                     "Reusing a legacy reference profile without a prompt fingerprint; "
@@ -292,14 +312,36 @@ def prepare_reference(
         if identity_matches:
             logger.info("Reusing reference style profile: %s", cache_path)
             if cached.get("status") == "completed":
+                if prompt_only_change:
+                    old_identity = dict(saved_identity)
+                    old_identity["prompt_sha256"] = cached.get(
+                        "active_prompt_sha256",
+                        old_identity.get("prompt_sha256"),
+                    )
+                    cached.setdefault("prompt_change_history", []).append(
+                        prompt_change_event(
+                            "reference-profile-cache-reuse",
+                            old_identity,
+                            identity,
+                        )
+                    )
+                    cached["active_prompt_sha256"] = identity["prompt_sha256"]
+                    _write_cache(cache_path, cached)
                 return _validate_profile(cached.get("profile"), subjects)
-            if saved_identity != identity:
+            if (
+                isinstance(saved_identity, dict)
+                and saved_identity.get("analysis_communicator")
+                != identity.get("analysis_communicator")
+            ):
                 logger.warning(
                     "Resuming partial reference analysis with a different model; "
                     "the profile may combine analyses from multiple models."
                 )
         else:
-            logger.info("Reference profile settings changed; analyzing again: %s", cache_path)
+            logger.warning(
+                "Reference profile settings changed; analyzing again: %s",
+                cache_path,
+            )
     units = _read_reference(path, ocr_engine, staging_dir)
     extracted_digest = hashlib.sha256()
     for unit in units:
@@ -337,6 +379,24 @@ def prepare_reference(
         ):
             raise ValueError(f"Invalid reference analysis model history: {cache_path}")
         batch_analysis_models = list(saved_models)
+    batch_prompt_sha256 = (
+        list(cached.get("batch_prompt_sha256", []))
+        if identity_matches and isinstance(cached, dict)
+        else []
+    )
+    if len(batch_prompt_sha256) != len(saved_batches):
+        batch_prompt_sha256 = [
+            cached.get("identity", {}).get("prompt_sha256", {})
+            for _ in saved_batches
+        ] if isinstance(cached, dict) else []
+    if prompt_only_change and isinstance(cached, dict):
+        cached.setdefault("prompt_change_history", []).append(
+            prompt_change_event(
+                "reference-profile-resume",
+                cached.get("identity", {}),
+                identity,
+            )
+        )
     partials = list(saved_batches)
     for batch_index in range(len(partials), len(batches)):
         batch = batches[batch_index]
@@ -397,9 +457,27 @@ def prepare_reference(
             item["examples"] = resolved_examples
         partials.append(_validate_profile(partial, subjects))
         batch_analysis_models.append(identity["analysis_communicator"]["model_name"])
+        batch_prompt_sha256.append(identity["prompt_sha256"])
         if reference_fingerprint(path) != fingerprint:
             raise ValueError("Reference paper or its images changed during style analysis.")
-        _write_cache(cache_path, {"identity": identity, "status": "in_progress", "input_sha256": input_sha256, "batches": partials, "batch_analysis_models": batch_analysis_models})
+        _write_cache(cache_path, {
+            "identity": (
+                cached.get("identity")
+                if prompt_only_change and isinstance(cached, dict)
+                else identity
+            ),
+            "active_prompt_sha256": identity["prompt_sha256"],
+            "prompt_change_history": (
+                cached.get("prompt_change_history", [])
+                if isinstance(cached, dict)
+                else []
+            ),
+            "status": "in_progress",
+            "input_sha256": input_sha256,
+            "batches": partials,
+            "batch_analysis_models": batch_analysis_models,
+            "batch_prompt_sha256": batch_prompt_sha256,
+        })
     profile = {"subjects": {}}
     for subject in subjects:
         items = [partial["subjects"][subject] for partial in partials]
@@ -419,7 +497,25 @@ def prepare_reference(
             "style": " ".join(styles), "chapters": chapters,
             "examples": examples_merged[:6],
         }
-    _write_cache(cache_path, {"identity": identity, "status": "completed", "input_sha256": input_sha256, "batches": partials, "batch_analysis_models": batch_analysis_models, "profile": profile})
+    _write_cache(cache_path, {
+        "identity": (
+            cached.get("identity")
+            if prompt_only_change and isinstance(cached, dict)
+            else identity
+        ),
+        "active_prompt_sha256": identity["prompt_sha256"],
+        "prompt_change_history": (
+            cached.get("prompt_change_history", [])
+            if isinstance(cached, dict)
+            else []
+        ),
+        "status": "completed",
+        "input_sha256": input_sha256,
+        "batches": partials,
+        "batch_analysis_models": batch_analysis_models,
+        "batch_prompt_sha256": batch_prompt_sha256,
+        "profile": profile,
+    })
     return profile
 
 

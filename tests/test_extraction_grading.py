@@ -316,6 +316,27 @@ class ExtractionGradingTests(unittest.TestCase):
             bad = ET.fromstring(apply_markdown_grading([wrong_subject], grouped)[0])
             self.assertIn("grading:unsupported", [tag.text for tag in bad.findall("tags/tag/text")])
 
+    def test_normalized_simple_markdown_scoring_requires_complete_evidence(self):
+        markdown = (
+            "## Scoped marking schemes\n### Scheme 1: Mathematics — A\n"
+            "- Origin: `paper`\n"
+            "- Marking scheme: Single-choice options: correct +4, incorrect -1, unanswered 0.\n"
+        )
+        node = ('<question type="multichoice"><single>true</single>'
+                '<answer fraction="100"><text>A</text></answer>'
+                '<answer fraction="0"><text>B</text></answer><tags>'
+                + "".join(f"<tag><text>{tag}</text></tag>" for tag in [
+                    "grading-policy:policy-1", "grading-mode:single-choice", "grading-correct:4",
+                    "grading-incorrect:-1", "grading-unanswered:0",
+                ]) + '</tags></question>')
+        result = ET.fromstring(apply_markdown_grading([node], markdown)[0])
+        self.assertEqual(result.findtext("defaultgrade"), "4.0000000")
+        self.assertEqual(result.findall("answer")[1].get("fraction"), "-25.0000000")
+        self.assertIn("review:required", [item.text for item in result.findall("tags/tag/text")])
+        incomplete = markdown.replace(", unanswered 0", "")
+        result = ET.fromstring(apply_markdown_grading([node], incomplete)[0])
+        self.assertIn("grading:unsupported", [item.text for item in result.findall("tags/tag/text")])
+
     def test_markdown_policy_routes_and_marks_unsupported_cases(self):
         markdown = (
             "# Profile\n## Scoped marking schemes\n"

@@ -37,6 +37,43 @@ def combined_path(directory):
 
 
 class MoodleCombinerTests(unittest.TestCase):
+    def test_formats_compact_sources_and_rebuilds_legacy_owned_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "questions.xml"
+            original = (
+                '<quiz><question type="category"><category><text>Bank</text></category>'
+                '</question><question type="bsconditional"><questiontext><text>'
+                '<![CDATA[\n<p>A &amp; B</p>\n]]></text>'
+                '<file name="image.png" encoding="base64"> YWJj\nZA== </file>'
+                '</questiontext><partialfraction>0.2500000</partialfraction>'
+                '<wrongfraction>-0.2500000</wrongfraction><exactonly>0</exactonly>'
+                '</question></quiz>'
+            )
+            source.write_text(original, encoding="utf-8")
+            destination = combined_path(root)
+            destination.write_text(
+                f'<?xml version="1.0" encoding="UTF-8"?>\n<quiz>\n<!-- {OWNER} -->\n</quiz>\n',
+                encoding="utf-8",
+            )
+
+            rebuild_combined_xml(root)
+            result = destination.read_text(encoding="utf-8")
+            self.assertIn('  </question>\n  <question type="bsconditional">', result)
+            self.assertIn(
+                "    <partialfraction>0.2500000</partialfraction>\n"
+                "    <wrongfraction>-0.2500000</wrongfraction>\n"
+                "    <exactonly>0</exactonly>\n  </question>",
+                result,
+            )
+            self.assertIn("<![CDATA[\n<p>A &amp; B</p>\n]]>", result)
+            quiz = ET.fromstring(result)
+            self.assertEqual(quiz[0].findtext("category/text"), "Bank")
+            self.assertEqual(quiz[1].findtext("questiontext/file"), " YWJj\nZA== ")
+            self.assertEqual(source.read_text(encoding="utf-8"), original)
+            rebuild_combined_xml(root)
+            self.assertEqual(destination.read_text(encoding="utf-8"), result)
+
     def test_selected_rebuild_excludes_other_languages_and_leaves_other_branches(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

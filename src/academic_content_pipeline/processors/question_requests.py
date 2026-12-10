@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Callable, Dict, List, Optional
 from ..ai_communicators import ImageAttachment, MultimodalBatch
 from ..pipeline_utils import build_language_instructions, load_prompt_template, write_prompt_snapshot
 from ..prompt_sections import prompt_fragment
+from ..prompt_change_provenance import prompt_change_event
 from .difficulty import build_chapter_difficulty_contract, build_chapter_difficulty_hint
 from .shared import _check_preserved_questions, _repair_malformed_xml, _xml_syntax_error, write_text_atomically
 
@@ -44,8 +45,12 @@ class QuestionRequestSession:
     validate_generated_xml: Optional[Callable[[str, Optional[int]], str]] = None
     exact_question_count_required: bool = False
     effective_difficulty_mix: Optional[str] = None
+    prompt_sha256: Dict[str, str | None] = field(default_factory=dict)
+    request_context: Dict[str, object] = field(default_factory=dict)
     master_cache_key: Optional[str] = None
+    master_request_provenance: Optional[Dict[str, object]] = None
     chunk_request_keys: Dict[Path, str] = field(default_factory=dict)
+    chunk_request_provenance: Dict[Path, Dict[str, object]] = field(default_factory=dict)
 
     def generate(
         self,
@@ -159,11 +164,63 @@ class QuestionRequestSession:
             else:
                 request_digest.update(str(image.source).encode("utf-8"))
         request_sha256 = request_digest.hexdigest()
+        request_identity_payload = {
+            **self.request_context,
+            "source_sha256": hashlib.sha256(
+                markdown_text.encode("utf-8")
+            ).hexdigest(),
+            "request_variables": {
+                "question_count": requested_count,
+                "question_type_contract": (
+                    question_type_contract
+                    if request_question_type_contract is None
+                    else request_question_type_contract
+                ),
+                "question_count_contract": (
+                    question_count_contract
+                    if request_question_count is None
+                    else prompt_fragment(
+                        "shared/assessment/runtime_fragments.md",
+                        "chunk-question-count",
+                        requested_count=f"{requested_count}",
+                    )
+                ),
+                "difficulty_hint": difficulty_hint,
+                "difficulty_contract": difficulty_contract,
+                "languages": normalized_languages,
+                "paper_header": paper_header,
+                "duration_line": duration_line,
+                "standards": effective_standard,
+            },
+            "images_sha256": [
+                [
+                    image.reference_id,
+                    hashlib.sha256(image.to_bytes() or b"").hexdigest(),
+                ]
+                for image in batch_images
+            ],
+            "communicator": type(generator.communicator).__qualname__,
+            "model_name": str(getattr(generator.communicator, "model_name", "")),
+        }
+        request_identity_sha256 = hashlib.sha256(
+            json.dumps(
+                request_identity_payload,
+                sort_keys=True,
+                ensure_ascii=False,
+                default=str,
+            ).encode("utf-8")
+        ).hexdigest()
+        request_provenance = {
+            "request_identity_sha256": request_identity_sha256,
+            "prompt_sha256": self.prompt_sha256,
+        }
         snapshot_path = prompt_dir / f"{output_stem}_{label}_prompt.md"
         if chunk_cache_path is not None:
             self.chunk_request_keys[chunk_cache_path] = request_sha256
+            self.chunk_request_provenance[chunk_cache_path] = request_provenance
         if is_english_master:
             self.master_cache_key = request_sha256
+            self.master_request_provenance = request_provenance
             if chunk_cache_path is None:
                 cache_path = master_cache_dir / f"{output_stem}.json"
             if (
@@ -172,7 +229,38 @@ class QuestionRequestSession:
                 and not generator.force_overwrite
             ):
                 cache_payload = json.loads(cache_path.read_text(encoding="utf-8"))
-                if cache_payload.get("cache_key") == self.master_cache_key:
+                exact_match = cache_payload.get("cache_key") == self.master_cache_key
+                active_prompt_sha256 = cache_payload.get(
+                    "active_prompt_sha256",
+                    cache_payload.get("prompt_sha256"),
+                )
+                previously_allowed_match = bool(
+                    generator.allow_prompt_changes
+                    and not exact_match
+                    and cache_payload.get("request_identity_sha256")
+                    == request_identity_sha256
+                    and active_prompt_sha256 == self.prompt_sha256
+                )
+                prompt_only_match = bool(
+                    generator.allow_prompt_changes
+                    and not exact_match
+                    and cache_payload.get("request_identity_sha256")
+                    == request_identity_sha256
+                    and isinstance(active_prompt_sha256, dict)
+                    and active_prompt_sha256 != self.prompt_sha256
+                    and active_prompt_sha256.keys()
+                    == self.prompt_sha256.keys()
+                )
+                if (
+                    generator.allow_prompt_changes
+                    and not exact_match
+                    and not prompt_only_match
+                ):
+                    logger.info(
+                        "Not reusing English master %s: the saved request does not prove a prompt-only change (source, scoring, or cache provenance differs).",
+                        cache_path,
+                    )
+                if exact_match or previously_allowed_match or prompt_only_match:
                     cached_artifact = cache_payload.get("artifact")
                     if not isinstance(cached_artifact, str) or not cached_artifact.strip():
                         if generator.output_format != "xml":
@@ -185,6 +273,34 @@ class QuestionRequestSession:
                         except ValueError as exc:
                             logger.warning("Ignoring invalid English master cache %s: %s", cache_path, exc)
                         else:
+                            if prompt_only_match:
+                                cache_payload.setdefault(
+                                    "prompt_change_history", []
+                                ).append(
+                                    prompt_change_event(
+                                        "question-master-cache-reuse",
+                                        {
+                                            "prompt_sha256": active_prompt_sha256
+                                        },
+                                        {"prompt_sha256": self.prompt_sha256},
+                                    )
+                                )
+                            if prompt_only_match or previously_allowed_match:
+                                cache_payload["active_prompt_sha256"] = (
+                                    self.prompt_sha256
+                                )
+                                cache_path.write_text(
+                                    json.dumps(
+                                        cache_payload,
+                                        ensure_ascii=False,
+                                    ),
+                                    encoding="utf-8",
+                                )
+                                logger.warning(
+                                    "Reusing an English master generated with older prompts; "
+                                    "its original prompt fingerprint is retained in %s.",
+                                    cache_path,
+                                )
                             logger.info("Reusing unchanged English master: %s", cache_path)
                             return cached_artifact
 
@@ -215,7 +331,7 @@ class QuestionRequestSession:
                         exc,
                     )
                 else:
-                    if (
+                    exact_match = (
                         isinstance(chunk_metadata, dict)
                         and chunk_metadata.get("prompt_sha256")
                         == request_sha256
@@ -223,12 +339,98 @@ class QuestionRequestSession:
                         == hashlib.sha256(
                             cached_chunk.encode("utf-8")
                         ).hexdigest()
+                    )
+                    prompt_only_match = bool(
+                        isinstance(chunk_metadata, dict)
+                        and generator.allow_prompt_changes
+                        and chunk_metadata.get("request_identity_sha256")
+                        == request_identity_sha256
+                        and isinstance(
+                            chunk_metadata.get(
+                                "active_prompt_sha256",
+                                chunk_metadata.get("result_prompt_sha256"),
+                            ),
+                            dict,
+                        )
+                        and chunk_metadata.get(
+                            "active_prompt_sha256",
+                            chunk_metadata.get("result_prompt_sha256"),
+                        )
+                        != self.prompt_sha256
+                        and chunk_metadata.get(
+                            "active_prompt_sha256",
+                            chunk_metadata.get("result_prompt_sha256", {}),
+                        ).keys()
+                        == self.prompt_sha256.keys()
+                        and chunk_metadata.get("artifact_sha256")
+                        == hashlib.sha256(
+                            cached_chunk.encode("utf-8")
+                        ).hexdigest()
+                    )
+                    if (
+                        generator.allow_prompt_changes
+                        and not exact_match
+                        and not prompt_only_match
                     ):
+                        logger.info(
+                            "Not reusing question chunk %s: the request digest includes changed source/scoring inputs or lacks prompt-only provenance.",
+                            chunk_cache_path,
+                        )
+                    previously_allowed_match = bool(
+                        isinstance(chunk_metadata, dict)
+                        and generator.allow_prompt_changes
+                        and chunk_metadata.get("request_identity_sha256")
+                        == request_identity_sha256
+                        and chunk_metadata.get(
+                            "active_prompt_sha256",
+                            chunk_metadata.get("result_prompt_sha256"),
+                        )
+                        == self.prompt_sha256
+                        and chunk_metadata.get("artifact_sha256")
+                        == hashlib.sha256(
+                            cached_chunk.encode("utf-8")
+                        ).hexdigest()
+                    )
+                    if exact_match or prompt_only_match or previously_allowed_match:
                         try:
                             cached_chunk = validate_generated_xml(cached_chunk, expected_xml_count)
                         except ValueError as exc:
                             logger.warning("Ignoring invalid question-type chunk %s: %s", chunk_cache_path, exc)
                         else:
+                            if prompt_only_match:
+                                chunk_metadata.setdefault(
+                                    "prompt_change_history", []
+                                ).append(
+                                    prompt_change_event(
+                                        "question-type-chunk-reuse",
+                                        {
+                                            "prompt_sha256": chunk_metadata.get(
+                                                "active_prompt_sha256",
+                                                chunk_metadata.get(
+                                                    "result_prompt_sha256"
+                                                ),
+                                            )
+                                        },
+                                        {"prompt_sha256": self.prompt_sha256},
+                                    )
+                                )
+                                logger.warning(
+                                    "Reusing a completed question chunk generated with older prompts: %s",
+                                    chunk_cache_path,
+                                )
+                            if prompt_only_match or previously_allowed_match:
+                                chunk_metadata["active_prompt_sha256"] = (
+                                    self.prompt_sha256
+                                )
+                                write_text_atomically(
+                                    chunk_metadata_path,
+                                    json.dumps(
+                                        chunk_metadata,
+                                        ensure_ascii=False,
+                                        indent=2,
+                                    )
+                                    + "\n",
+                                )
                             logger.info(
                                 "Reusing completed question-type chunk: %s",
                                 chunk_cache_path,
@@ -301,7 +503,13 @@ class QuestionRequestSession:
             temporary_cache_path = cache_path.with_suffix(".json.tmp")
             temporary_cache_path.write_text(
                 json.dumps(
-                    {"cache_key": self.master_cache_key, "artifact": generated},
+                    {
+                        "cache_key": self.master_cache_key,
+                        "request_identity_sha256": request_identity_sha256,
+                        "prompt_sha256": self.prompt_sha256,
+                        "active_prompt_sha256": self.prompt_sha256,
+                        "artifact": generated,
+                    },
                     ensure_ascii=False,
                 ),
                 encoding="utf-8",

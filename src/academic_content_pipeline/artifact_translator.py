@@ -19,6 +19,7 @@ from .pipeline_utils import (
     write_prompt_snapshot,
 )
 from .prompt_sections import prompt_fragment
+from .prompt_change_provenance import prompt_change_event
 
 logger = logging.getLogger("academic_content_pipeline")
 
@@ -232,6 +233,7 @@ def _translate_moodle_xml_in_chunks(
     prompt_snapshot_path: Optional[Path],
     force: bool,
     questions_per_chunk: int,
+    allow_prompt_changes: bool = False,
 ) -> str:
     if questions_per_chunk < 1:
         raise ValueError("Moodle XML translation chunk size must be at least 1.")
@@ -283,6 +285,32 @@ def _translate_moodle_xml_in_chunks(
             str(getattr(communicator, "model_name", "")).encode("utf-8")
         )
         cache_key = cache_key_digest.hexdigest()
+        prompt_sha256 = {
+            "system_instruction": hashlib.sha256(
+                system_instruction.encode("utf-8")
+            ).hexdigest(),
+            "template": hashlib.sha256(prompt_template.read_bytes()).hexdigest(),
+            "language_instruction": hashlib.sha256(
+                language_instruction.encode("utf-8")
+            ).hexdigest(),
+        }
+        request_identity_sha256 = hashlib.sha256(
+            json.dumps(
+                {
+                    "source_chunk_sha256": hashlib.sha256(
+                        source_chunk.encode("utf-8")
+                    ).hexdigest(),
+                    "target_language": target_language.casefold(),
+                    "communicator": type(communicator).__qualname__,
+                    "model_name": str(
+                        getattr(communicator, "model_name", "")
+                    ),
+                    "questions_per_chunk": questions_per_chunk,
+                },
+                sort_keys=True,
+                ensure_ascii=False,
+            ).encode("utf-8")
+        ).hexdigest()
         chunk_cache_path = (
             prompt_snapshot_path.parent
             / "translation_chunks"
@@ -294,7 +322,39 @@ def _translate_moodle_xml_in_chunks(
         cache_hit = False
         if chunk_cache_path is not None and chunk_cache_path.is_file() and not force:
             cache_payload = json.loads(chunk_cache_path.read_text(encoding="utf-8"))
-            if cache_payload.get("cache_key") == cache_key:
+            exact_match = cache_payload.get("cache_key") == cache_key
+            active_prompt_sha256 = cache_payload.get(
+                "active_prompt_sha256",
+                cache_payload.get("result_prompt_sha256"),
+            )
+            prompt_only_match = bool(
+                allow_prompt_changes
+                and not exact_match
+                and cache_payload.get("request_identity_sha256")
+                == request_identity_sha256
+                and isinstance(active_prompt_sha256, dict)
+                and active_prompt_sha256 != prompt_sha256
+                and active_prompt_sha256.keys()
+                == prompt_sha256.keys()
+            )
+            previously_allowed_match = bool(
+                allow_prompt_changes
+                and not exact_match
+                and cache_payload.get("request_identity_sha256")
+                == request_identity_sha256
+                and active_prompt_sha256 == prompt_sha256
+            )
+            if (
+                allow_prompt_changes
+                and not exact_match
+                and not prompt_only_match
+                and not previously_allowed_match
+            ):
+                logger.info(
+                    "Not reusing translation chunk %s: source XML, target, model, or saved prompt provenance differs.",
+                    chunk_cache_path,
+                )
+            if exact_match or prompt_only_match or previously_allowed_match:
                 cached_output = cache_payload.get("translated_chunk")
                 if not isinstance(cached_output, str) or not cached_output.strip():
                     logger.warning("Ignoring empty translation checkpoint %s.", chunk_cache_path)
@@ -308,6 +368,33 @@ def _translate_moodle_xml_in_chunks(
                     else:
                         chunk_output = cached_output
                         cache_hit = True
+                        if prompt_only_match:
+                            cache_payload.setdefault(
+                                "prompt_change_history", []
+                            ).append(
+                                prompt_change_event(
+                                    "translation-chunk-cache-reuse",
+                                    {
+                                        "prompt_sha256": active_prompt_sha256
+                                    },
+                                    {"prompt_sha256": prompt_sha256},
+                                )
+                            )
+                            logger.warning(
+                                "Reusing a translation chunk produced with older prompts; "
+                                "its origin is recorded in %s.",
+                                chunk_cache_path,
+                            )
+                        if prompt_only_match or previously_allowed_match:
+                            cache_payload["active_prompt_sha256"] = prompt_sha256
+                            temporary_cache_path = chunk_cache_path.with_suffix(
+                                ".json.tmp"
+                            )
+                            temporary_cache_path.write_text(
+                                json.dumps(cache_payload, ensure_ascii=False),
+                                encoding="utf-8",
+                            )
+                            temporary_cache_path.replace(chunk_cache_path)
                         logger.info("Reusing validated Moodle XML translation chunk %s/%s.", chunk_index, chunk_count)
 
         if not cache_hit:
@@ -356,7 +443,14 @@ def _translate_moodle_xml_in_chunks(
             temporary_cache_path = chunk_cache_path.with_suffix(".json.tmp")
             temporary_cache_path.write_text(
                 json.dumps(
-                    {"cache_key": cache_key, "translated_chunk": chunk_output},
+                    {
+                        "cache_key": cache_key,
+                        "request_identity_sha256": request_identity_sha256,
+                        "result_prompt_sha256": prompt_sha256,
+                        "active_prompt_sha256": prompt_sha256,
+                        "prompt_change_history": [],
+                        "translated_chunk": chunk_output,
+                    },
                     ensure_ascii=False,
                 ),
                 encoding="utf-8",
@@ -412,6 +506,7 @@ def translate_assessment_artifact(
     prompt_snapshot_path: Optional[Path] = None,
     force: bool = False,
     xml_chunk_size: int = XML_QUESTIONS_PER_TRANSLATION,
+    allow_prompt_changes: bool = False,
 ) -> str:
     """Translate a generated English artifact while retaining the English content."""
     normalized_format = output_format.lower()
@@ -450,6 +545,7 @@ def translate_assessment_artifact(
             prompt_snapshot_path=prompt_snapshot_path,
             force=force,
             questions_per_chunk=xml_chunk_size,
+            allow_prompt_changes=allow_prompt_changes,
         )
         translated_artifact = _append_moodle_language_tag(
             translated_artifact, target_language

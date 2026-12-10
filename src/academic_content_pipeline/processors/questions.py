@@ -1,6 +1,7 @@
 """Questions content processing."""
 
 import json
+import hashlib
 import logging
 import time
 import xml.etree.ElementTree as ET
@@ -22,7 +23,7 @@ from ..assessment_grading import finalize_generated_grading, generation_grading_
 from ..output_renderers import OutputRenderer
 from ..resource_paths import resource_path
 from ..pipeline_utils import assemble_prompt_files, fix_and_inject_moodle_xml, unique_image_items
-from ..prompt_sections import prompt_fragment
+from ..prompt_sections import prompt_fingerprints, prompt_fragment
 from .shared import (
     build_generated_output_stem, build_paper_metadata, instruction_profile_with_duration, load_yaml_or_json_file,
     resolve_output_layout,
@@ -100,9 +101,11 @@ class QuestionGenerator:
         top_category: Optional[str] = None,
         source_root: Optional[Path] = None,
         repair_invalid_xml: bool = False,
+        allow_prompt_changes: bool = False,
     ):
         self.communicator = communicator
         self.repair_invalid_xml = repair_invalid_xml
+        self.allow_prompt_changes = bool(allow_prompt_changes)
         self.ocr_engine = ocr_engine or MistralOCREngine()
         self.rules_dict = rules_dict or {}
         self.top_category = top_category
@@ -511,6 +514,56 @@ class QuestionGenerator:
             validate_generated_xml=validate_generated_xml,
             exact_question_count_required=exact_question_count_required,
             effective_difficulty_mix=effective_difficulty_mix,
+            prompt_sha256={
+                **prompt_fingerprints({
+                    "generation_request": PROMPTS_DIR
+                    / "commands/generate-questions/generation_request.md",
+                    "assessment_runtime": PROMPTS_DIR
+                    / "shared/assessment/runtime_fragments.md",
+                    "assessment_question_types": PROMPTS_DIR
+                    / "shared/assessment/question_type_contract.md",
+                    "grading_runtime": PROMPTS_DIR
+                    / "shared/grading/runtime_fragments.md",
+                }),
+                "assembled_system_instruction": hashlib.sha256(
+                    (
+                        system_instruction.removesuffix(
+                            "\n\n" + generation_grading_contract(paper_spec)
+                        )
+                        if self.output_format == "xml"
+                        else system_instruction
+                    ).encode("utf-8")
+                ).hexdigest(),
+            },
+            request_context={
+                "paper_spec_sha256": hashlib.sha256(
+                    json.dumps(
+                        paper_spec,
+                        sort_keys=True,
+                        ensure_ascii=False,
+                        default=str,
+                    ).encode("utf-8")
+                ).hexdigest(),
+                "grading_contract_sha256": hashlib.sha256(
+                    generation_grading_contract(paper_spec).encode("utf-8")
+                ).hexdigest(),
+                "question_types_sha256": hashlib.sha256(
+                    self.question_types_path.read_bytes()
+                ).hexdigest()
+                if self.question_types_path.is_file()
+                else None,
+                "settings": {
+                    "output_format": self.output_format,
+                    "pdf_engine": self.pdf_engine,
+                    "standards": self.standards,
+                    "tags": self.tags,
+                    "difficulty_mix": effective_difficulty_mix,
+                    "num_papers": self.num_papers,
+                    "exact_question_count_required": exact_question_count_required,
+                    "separate_by_question_type": self.separate_by_question_type,
+                    "translate_to": self.translate_to,
+                },
+            },
         )
         generate_for_languages = request_session.generate
 
@@ -654,6 +707,7 @@ class QuestionGenerator:
                 master_cache_dir / f"{translated_stem}.translation.json"
             )
             cached_translation = False
+            cached_translation_prompt_change = False
             if (
                 self.translate_to
                 and not self.force_overwrite
@@ -672,8 +726,63 @@ class QuestionGenerator:
                     and translation_metadata.get("target_language")
                     == target_language.casefold()
                 )
+                cached_translation_prompt_change = bool(
+                    not cached_translation
+                    and self.allow_prompt_changes
+                    and request_session.master_request_provenance is not None
+                    and translation_metadata.get("request_identity_sha256")
+                    == request_session.master_request_provenance.get(
+                        "request_identity_sha256"
+                    )
+                    and isinstance(
+                        translation_metadata.get("result_prompt_sha256"), dict
+                    )
+                    and translation_metadata.get("result_prompt_sha256")
+                    != request_session.master_request_provenance.get(
+                        "prompt_sha256"
+                    )
+                    and translation_metadata.get(
+                        "result_prompt_sha256", {}
+                    ).keys()
+                    == request_session.master_request_provenance.get(
+                        "prompt_sha256", {}
+                    ).keys()
+                )
+                cached_translation = (
+                    cached_translation or cached_translation_prompt_change
+                )
             if cached_translation:
                 translated_paths = expected_translated_paths
+                if cached_translation_prompt_change:
+                    from ..prompt_change_provenance import prompt_change_event
+
+                    translation_metadata.setdefault(
+                        "prompt_change_history", []
+                    ).append(
+                        prompt_change_event(
+                            "question-translation-cache-reuse",
+                            {
+                                "prompt_sha256": translation_metadata.get(
+                                    "result_prompt_sha256"
+                                )
+                            },
+                            {
+                                "prompt_sha256": request_session
+                                .master_request_provenance["prompt_sha256"]
+                            },
+                        )
+                    )
+                    translation_metadata_path.write_text(
+                        json.dumps(
+                            translation_metadata, ensure_ascii=False
+                        ),
+                        encoding="utf-8",
+                    )
+                    logger.warning(
+                        "Reusing an existing translation from an older question prompt; "
+                        "provenance retained in %s.",
+                        translation_metadata_path,
+                    )
                 logger.info(
                     "Reusing %s translation generated from the current English master.",
                     target_language,
@@ -693,6 +802,7 @@ class QuestionGenerator:
                     prompt_snapshot_path=prompt_dir
                     / f"{translated_stem}_translation_prompt.md",
                     force=self.force_overwrite,
+                    allow_prompt_changes=self.allow_prompt_changes,
                 )
                 translated_paths = render_artifact(
                     translated, translated_stem, ["english", target_language]
@@ -707,6 +817,17 @@ class QuestionGenerator:
                             {
                                 "master_cache_key": request_session.master_cache_key,
                                 "target_language": target_language.casefold(),
+                                **(
+                                    request_session.master_request_provenance or {}
+                                ),
+                                "result_prompt_sha256": (
+                                    request_session.master_request_provenance.get(
+                                        "prompt_sha256"
+                                    )
+                                    if request_session.master_request_provenance
+                                    else None
+                                ),
+                                "prompt_change_history": [],
                             },
                             ensure_ascii=False,
                         ),

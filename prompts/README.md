@@ -8,6 +8,7 @@ The canonical prompt files are grouped by CLI command:
 | `generate-questions` | `commands/generate-questions/` (generation, type allocation) | `shared/core/`, `shared/assessment/`, `shared/grading/`, `exams/tutorial/` |
 | `generate-paper` | `commands/generate-paper/` (generation, batch planning, reference analysis) | `shared/core/`, `shared/assessment/`, `shared/grading/`, `exams/instructions/`, `exams/syllabus/` |
 | `generate-tutorial` | `commands/generate-tutorial/` (generation, review, fix, math repair) | `shared/core/`, `exams/tutorial/` |
+| `syllabus proposal` | `commands/syllabus-proposal/` (test-only, primary-first exam chapter mapping) | None |
 | `translate-artifacts` | `commands/translate-artifacts/` (translation, retry) | `shared/core/` |
 
 These are inventories, not a second prompt selection mechanism: CLI options,

@@ -13,6 +13,31 @@ from academic_content_pipeline import grading_profiles as runner
 
 
 class GradingProfileTests(unittest.TestCase):
+    def test_validate_policy_against_bilingual_ocr(self):
+        from academic_content_pipeline.grading_policy import validate_paper
+
+        policy = {"identity": "B Tech", "year": 2025, "sections": [
+            {"heading": "Mathematics Section A", "questions": "1-2"},
+            {"heading": "Physics Section A", "questions": "3"},
+        ]}
+        markdown = (
+            "| Question Paper Name : | B Tech |\n"
+            "| **Creation Date :** | 2025-04-08 |\n"
+            "## Mathematics Section A\n"
+            "**Question Number :** 1 **Question Id :** 101\n"
+            "Question Number : 1 Question Id : 101\n"
+            "# Options\nQuestion Number : 2 Question Id : 102\n"
+            "Physics Section A\nQuestion Number : 3 Question Id : 103\n"
+        )
+        validate_paper(policy, markdown)
+        for invalid in (
+            markdown.replace("Question Number : 1 Question Id : 101", "Question Number : 1 Question Id : 999"),
+            markdown.replace("Question Number : 2 Question Id : 102", "Question Number : 2 Question Id : 101"),
+            markdown.replace("Question Number : 3", "Question Number : 4"),
+        ):
+            with self.assertRaises(ValueError):
+                validate_paper(policy, invalid)
+
     def test_discover_year_policy_is_bounded_and_rejects_ambiguous_years(self):
         from academic_content_pipeline.grading_policy import discover_year_policy
 
@@ -59,7 +84,7 @@ class GradingProfileTests(unittest.TestCase):
             self.assertIn(f"grading policy: {policy}", stdout.getvalue())
             self.assertIn("grading policy: none", stdout.getvalue())
 
-    def test_policy_flags_conflicts_and_unsigned_wrong_marks(self):
+    def test_policy_matches_unsigned_wrong_marks_and_flags_conflicts(self):
         from academic_content_pipeline.grading_policy import resolve_policy
 
         policy = {"sections": [
@@ -83,8 +108,22 @@ class GradingProfileTests(unittest.TestCase):
         self.assertEqual(resolved[0]["field_sources"]["correct"], ["policy", "paper"])
         self.assertEqual(resolved[0]["field_sources"]["unanswered"], ["policy"])
         profile["schemes"][0]["evidence"] = ["correct 4, Wrong Marks : 1"]
-        ambiguous = resolve_policy(profile, policy)["schemes"]
-        self.assertTrue(all(entry["origin"] == "policy" and entry["conflicts"] for entry in ambiguous))
+        resolved = resolve_policy(profile, policy)["schemes"]
+        self.assertEqual(resolved[0]["field_sources"]["incorrect"], ["policy", "paper"])
+        self.assertFalse(resolved[0]["conflicts"])
+        profile["schemes"][0]["scheme"] = "Correct Marks : 4 Wrong Marks : 1"
+        resolved = resolve_policy(profile, policy)["schemes"]
+        self.assertEqual(resolved[0]["field_sources"]["incorrect"], ["policy", "paper"])
+        self.assertFalse(resolved[0]["conflicts"])
+        profile["schemes"][0]["scheme"] = "Single-choice options: correct 4, incorrect -1"
+        resolved = resolve_policy(profile, policy)["schemes"]
+        self.assertEqual(resolved[0]["field_sources"]["incorrect"], ["policy", "paper"])
+        self.assertFalse(resolved[0]["conflicts"])
+        for evidence in ("correct 4, Wrong Marks : 2", "correct 4, Wrong Marks : +1",
+                         "correct 4, wrong 1"):
+            profile["schemes"][0]["evidence"] = [evidence]
+            ambiguous = resolve_policy(profile, policy)["schemes"]
+            self.assertTrue(all(entry["origin"] == "policy" and entry["conflicts"] for entry in ambiguous))
         profile["schemes"][0]["scheme"] = "partial credit for any correct option"
         self.assertTrue(all(entry["origin"] == "unknown"
                             for entry in resolve_policy(profile, policy)["schemes"]))

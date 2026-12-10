@@ -27,9 +27,10 @@ from ..pipeline_utils import (
     LANGUAGE_CATALOG_PATH, LANGUAGE_RULES_PATH, assemble_prompt_files,
     build_language_instructions, configuration_differences,
     extract_clean_question_nodes_with_status, load_prompt_template,
-    fix_and_inject_moodle_xml, unique_image_items, write_prompt_snapshot,
+    fix_and_inject_moodle_xml, format_moodle_xml, unique_image_items, write_prompt_snapshot,
 )
 from ..prompt_sections import prompt_fingerprints, prompt_fragment
+from ..prompt_change_provenance import prompt_change_event
 from ..prompt_paths import canonical_prompt_path, legacy_prompt_path
 from .shared import (
     _check_preserved_questions, _repair_malformed_xml, _xml_syntax_error,
@@ -256,6 +257,7 @@ class QuestionPaperExtractor:
         force_grading_profile: bool = False,
         default_scheme: Optional[str] = DEFAULT_SCHEME,
         grading_policy: Optional[Path] = None,
+        allow_prompt_changes: bool = False,
     ):
         self.communicator = communicator
         self.page_check_communicator = page_check_communicator or communicator
@@ -291,6 +293,7 @@ class QuestionPaperExtractor:
         self.force_grading_profile = force_grading_profile
         self.default_scheme = default_scheme
         self.grading_policy = grading_policy
+        self.allow_prompt_changes = bool(allow_prompt_changes)
         if grading_policy is not None and not use_grading_profile:
             raise ValueError("--grading-policy requires --use-grading-profile.")
         if default_scheme is not None and not default_scheme.strip():
@@ -546,7 +549,7 @@ class QuestionPaperExtractor:
         current_configuration: Dict[str, Any],
         pdf_path: Path,
         operation: str,
-    ) -> None:
+    ) -> bool:
         legacy_rules = {
             name: legacy_prompt_path(value) if name in _RULE_FILE_KEYS and value else value
             for name, value in self.rules_dict.items()
@@ -558,7 +561,16 @@ class QuestionPaperExtractor:
         if isinstance(saved_configuration, dict) and saved_configuration.get("rules_identity_version") == 2:
             comparison_configuration = self._checkpoint_configuration(rules_identity_version=2)
         if self._checkpoint_configuration_matches(saved_configuration, comparison_configuration, legacy_hash):
-            return
+            return False
+        if self.allow_prompt_changes and self._is_prompt_only_checkpoint_change(
+            saved_configuration, current_configuration
+        ):
+            logger.warning(
+                "Allowing prompt-only checkpoint change for %s; existing responses retain "
+                "their original prompt provenance.",
+                pdf_path.name,
+            )
+            return True
         if isinstance(saved_configuration, dict):
             differences = configuration_differences(
                 self._comparable_checkpoint_configuration(saved_configuration),
@@ -574,6 +586,116 @@ class QuestionPaperExtractor:
         raise ValueError(
             f"Cannot {operation} {pdf_path.name}: extraction settings differ from its checkpoint."
         )
+
+    def _is_prompt_only_checkpoint_change(
+        self, saved_configuration: Any, current_configuration: Dict[str, Any]
+    ) -> bool:
+        if not isinstance(saved_configuration, dict):
+            return False
+        prompt_ignored_comparison_keys = (
+            "model_name",
+            "agent_name",
+            "agent_type",
+            "bucket_name",
+            "ocr_model",
+            "verify_online",
+            "page_check_model_name",
+        )
+        if any(
+            saved_configuration.get(key) != current_configuration.get(key)
+            for key in prompt_ignored_comparison_keys
+        ):
+            return False
+        saved = self._comparable_checkpoint_configuration(saved_configuration)
+        current = self._comparable_checkpoint_configuration(current_configuration)
+        prompt_keys = ("prompt_sha256", "grading_prompt_sha256")
+        for key in prompt_keys:
+            if key not in saved and key not in current:
+                continue
+            if not isinstance(saved.get(key), dict) or not isinstance(
+                current.get(key), dict
+            ) or saved[key].keys() != current[key].keys():
+                return False
+        changed_rule_keys = {
+            key for key in saved["prompt_sha256"]
+            if key.startswith("rule:")
+            and saved["prompt_sha256"][key] != current["prompt_sha256"][key]
+        }
+        saved_without_prompts = {
+            key: value for key, value in saved.items()
+            if key not in {*prompt_keys, "rules_sha256"}
+        }
+        current_without_prompts = {
+            key: value for key, value in current.items()
+            if key not in {*prompt_keys, "rules_sha256"}
+        }
+        if saved_without_prompts != current_without_prompts:
+            return False
+        if all(saved.get(key) == current.get(key) for key in prompt_keys):
+            return False
+        if saved.get("rules_sha256") == current.get("rules_sha256"):
+            return True
+        if not changed_rule_keys or saved.get("rules_identity_version") != 3:
+            return False
+        active_rule_keys = {"main_prompt", "instruction_file", "reasoning_rules"}
+        if self.output_format == "pdf":
+            active_rule_keys.update({"pdf_rules", f"pdf_rules_{self.pdf_engine}"})
+        else:
+            active_rule_keys.update(
+                {"xml_rules", "xml_extraction_rules", "tags_rules", "templates"}
+            )
+        current_identity = {
+            name: (
+                {"sha256": self._sha256_file(canonical_prompt_path(value))}
+                if name in _RULE_FILE_KEYS and value
+                else value
+            )
+            for name, value in self.rules_dict.items()
+            if name not in _RULE_FILE_KEYS or name in active_rule_keys
+        }
+        for key in changed_rule_keys:
+            name = key.removeprefix("rule:")
+            value = current_identity.get(name)
+            if not isinstance(value, dict) or set(value) != {"sha256"}:
+                return False
+            value["sha256"] = saved["prompt_sha256"][key]
+        reconstructed_saved_hash = hashlib.sha256(
+            json.dumps(current_identity, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()
+        return reconstructed_saved_hash == saved.get("rules_sha256")
+
+    @staticmethod
+    def _record_checkpoint_prompt_change(
+        manifest: Dict[str, Any],
+        current_configuration: Dict[str, Any],
+        manifest_path: Path,
+        operation: str,
+    ) -> None:
+        old_configuration = manifest.get("configuration")
+        if not isinstance(old_configuration, dict):
+            return
+        event = prompt_change_event(
+            operation,
+            old_configuration,
+            current_configuration,
+            prompt_keys=("prompt_sha256", "grading_prompt_sha256"),
+        )
+        event["old_rules_sha256"] = old_configuration.get("rules_sha256")
+        event["new_rules_sha256"] = current_configuration.get("rules_sha256")
+        manifest.setdefault("prompt_change_history", []).append(event)
+        for record in manifest.get("batches", []):
+            record.setdefault("prompt_provenance", []).append(
+                {
+                    "prompt_sha256": old_configuration.get("prompt_sha256"),
+                    "grading_prompt_sha256": old_configuration.get(
+                        "grading_prompt_sha256"
+                    ),
+                    "source": "checkpoint-existing",
+                    "recorded_at": event["recorded_at"],
+                }
+            )
+        manifest["configuration"] = current_configuration
+        write_json_atomically(manifest_path, manifest)
 
     @staticmethod
     def _load_extraction_manifest(path: Path) -> Dict[str, Any]:
@@ -622,6 +744,22 @@ class QuestionPaperExtractor:
         )
         manifest_path = paper_dir / f"{output_stem}.extract.json"
         batch_output_dir = paper_dir / f".{output_stem}.extract_batches"
+        if manifest_path.is_file():
+            saved_manifest = self._load_extraction_manifest(manifest_path)
+            if saved_manifest.get("status") == "offline_repair_pending":
+                raise ValueError(
+                    "Offline extraction repair was interrupted. Restore the XML, batches and "
+                    "checkpoint from its backup before continuing."
+                )
+            if (self.resume or self.replace_pages) and any(
+                repair.get("operation") == "reviewed-policy-regrade"
+                for repair in saved_manifest.get("offline_repairs", [])
+            ):
+                raise ValueError(
+                    "This checkpoint was regraded offline with a different policy. "
+                    "Resume and page replacement cannot reproduce that grading; use a new "
+                    "output directory or --force after backing up the recovered output."
+                )
         existing_output = find_existing_output(
             paper_dir,
             pdf_path.stem,
@@ -709,12 +847,17 @@ class QuestionPaperExtractor:
                         "repair transaction from an earlier version. Preserve the current XML "
                         "and checkpoint files and recover them manually before continuing."
                     )
-                self._require_checkpoint_configuration(
+                current_configuration = self._checkpoint_configuration()
+                prompt_changed = self._require_checkpoint_configuration(
                     manifest.get("configuration"),
-                    self._checkpoint_configuration(),
+                    current_configuration,
                     pdf_path,
                     "resume",
                 )
+                if prompt_changed:
+                    self._record_checkpoint_prompt_change(
+                        manifest, current_configuration, manifest_path, "resume"
+                    )
                 if (
                     manifest.get("status") == "completed"
                     and existing_output is not None
@@ -747,12 +890,17 @@ class QuestionPaperExtractor:
                 raise ValueError(
                     f"Cannot replace pages for {pdf_path.name}: the source PDF changed since extraction."
                 )
-            self._require_checkpoint_configuration(
+            current_configuration = self._checkpoint_configuration()
+            prompt_changed = self._require_checkpoint_configuration(
                 manifest.get("configuration"),
-                self._checkpoint_configuration(),
+                current_configuration,
                 pdf_path,
                 "replace pages for",
             )
+            if prompt_changed:
+                self._record_checkpoint_prompt_change(
+                    manifest, current_configuration, manifest_path, "replace-pages"
+                )
             if manifest.get("status") == "in_progress" and (
                 manifest.get("operation") != "replace_pages"
                 or manifest.get("replace_pages") != self.replace_pages
@@ -771,10 +919,18 @@ class QuestionPaperExtractor:
                 if not manifest_path.is_file():
                     raise ValueError("Existing XML has no checkpoint for the requested grading profile.")
                 existing_manifest = self._load_extraction_manifest(manifest_path)
-                self._require_checkpoint_configuration(
-                    existing_manifest.get("configuration"), self._checkpoint_configuration(),
+                current_configuration = self._checkpoint_configuration()
+                prompt_changed = self._require_checkpoint_configuration(
+                    existing_manifest.get("configuration"), current_configuration,
                     pdf_path, "reuse",
                 )
+                if prompt_changed:
+                    self._record_checkpoint_prompt_change(
+                        existing_manifest,
+                        current_configuration,
+                        manifest_path,
+                        "reuse",
+                    )
                 if (
                     existing_manifest.get("status") != "completed"
                     or existing_manifest.get("final_sha256") != self._sha256_file(existing_output)
@@ -1043,7 +1199,7 @@ class QuestionPaperExtractor:
                     current_xml = flag_unreviewed_grading(current_xml)
                 if self.category_path is not None:
                     current_xml = set_moodle_category(current_xml, self.category_path)
-                write_text_atomically(output_filepath, current_xml)
+                write_text_atomically(output_filepath, format_moodle_xml(current_xml))
 
             for batch_index, (batch_id, filtered_batch) in enumerate(
                 zip(expected_batch_ids, page_batches),
@@ -1093,6 +1249,28 @@ class QuestionPaperExtractor:
                     and response_path.is_file()
                 ):
                     recovered_response = response_path.read_text(encoding="utf-8")
+                    if recovered_response.strip() and not record.get("response_provenance"):
+                        old_provenance = record.get("prompt_provenance", [])
+                        old_prompts = (
+                            {
+                                key: old_provenance[-1][key]
+                                for key in ("prompt_sha256", "grading_prompt_sha256")
+                                if key in old_provenance[-1]
+                            }
+                            if old_provenance
+                            else {"source": "legacy-response-prompt-unrecorded"}
+                        )
+                        record.setdefault("response_provenance", []).append(
+                            {
+                                **old_prompts,
+                                "source": "resumed-saved-response",
+                                "response_sha256": hashlib.sha256(
+                                    recovered_response.encode("utf-8")
+                                ).hexdigest(),
+                                "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                            }
+                        )
+                        write_json_atomically(manifest_path, manifest)
                 elif (
                     self.repair_invalid_xml
                     and record.get("status") == "failed"
@@ -1171,6 +1349,20 @@ class QuestionPaperExtractor:
                                 f"Empty extraction response for pages {batch_start}-{batch_end}."
                             )
                         write_text_atomically(response_path, raw_batch_output)
+                        record.setdefault("response_provenance", []).append(
+                            {
+                                "prompt_sha256": configuration.get("prompt_sha256"),
+                                "grading_prompt_sha256": configuration.get(
+                                    "grading_prompt_sha256"
+                                ),
+                                "source": "new-response",
+                                "response_sha256": hashlib.sha256(
+                                    raw_batch_output.encode("utf-8")
+                                ).hexdigest(),
+                                "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                            }
+                        )
+                        write_json_atomically(manifest_path, manifest)
 
                     valid_nodes, parse_error = extract_clean_question_nodes_with_status(
                         raw_batch_output

@@ -173,6 +173,7 @@ def command_for_spec(
     sample_pdf: Path | None,
     exam_duration_minutes: int | None,
     resume: bool,
+    allow_prompt_changes: bool = False,
     force: bool,
     reference_analysis_mode: str = "batched",
     reference_papers: List[str] | None = None,
@@ -229,6 +230,8 @@ def command_for_spec(
         command.extend(["--exam-duration-minutes", str(exam_duration_minutes)])
     if resume:
         command.append("--resume")
+    if allow_prompt_changes:
+        command.append("--allow-prompt-changes")
     if force:
         command.append("--force")
     if repair_invalid_xml:
@@ -354,6 +357,11 @@ def main(argv: List[str] | None = None) -> int:
         action="store_true",
         help="Resume an existing checkpoint, or start a new run if none exists.",
     )
+    parser.add_argument(
+        "--allow-prompt-changes",
+        action="store_true",
+        help="Opt in to prompt-only checkpoint reuse and record mixed prompt provenance.",
+    )
     parser.add_argument("--force", action="store_true", help="Start a fresh run in an existing output directory.")
     parser.add_argument("--repair-invalid-xml", action="store_true", help="Attempt AI syntax repair of malformed XML.")
     parser.add_argument("--dry-run", action="store_true", help="Print commands without running them.")
@@ -426,6 +434,7 @@ def main(argv: List[str] | None = None) -> int:
             sample_pdf=args.sample_pdf,
             exam_duration_minutes=args.exam_duration_minutes,
             resume=args.resume,
+            allow_prompt_changes=args.allow_prompt_changes,
             force=args.force,
             reference_analysis_mode=args.reference_analysis_mode,
             reference_analysis_model_name=args.reference_analysis_model_name,

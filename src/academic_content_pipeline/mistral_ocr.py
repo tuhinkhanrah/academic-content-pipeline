@@ -61,7 +61,7 @@ class MistralOCREngine:
         self.cache_dir = Path(cache_dir) if cache_dir is not None else Path("output/ocr/cache")
         self.enable_cache = bool(enable_cache)
         self.cache_stats = {"hit": 0, "miss": 0, "skipped": 0}
-        self.http_client = httpx.Client(verify=False, timeout=300.0)
+        self.http_client = httpx.Client(verify=True, timeout=300.0)
         self.client = Mistral(api_key=self.api_key, client=self.http_client)
 
     def _ensure_cache_defaults(self) -> None:
@@ -114,6 +114,20 @@ class MistralOCREngine:
             for chunk in iter(lambda: f.read(4096), b""):
                 sha256.update(chunk)
         return sha256.hexdigest()
+
+    @staticmethod
+    def _find_uploaded_file_id(files: List[object], file_hash: str) -> Optional[str]:
+        """Find a previously uploaded PDF by hash, regardless of its local filename."""
+        prefix = f"{file_hash}_"
+        return next(
+            (
+                getattr(file, "id", None)
+                for file in files
+                if isinstance(getattr(file, "filename", None), str)
+                and file.filename.startswith(prefix)
+            ),
+            None,
+        )
 
     @staticmethod
     def normalize_page_range(page_range: Optional[List[int]]) -> Optional[Tuple[int, int]]:
@@ -361,7 +375,7 @@ class MistralOCREngine:
             remote_filename = f"{file_hash}_{sliced_pdf.name}"
 
             my_files = self.client.files.list()
-            uploaded_file_id = next((f.id for f in my_files.data if f.filename == remote_filename), None)
+            uploaded_file_id = self._find_uploaded_file_id(my_files.data, file_hash)
 
             if not uploaded_file_id:
                 logger.info(f"Uploading '{sliced_pdf.name}' to Mistral OCR...")

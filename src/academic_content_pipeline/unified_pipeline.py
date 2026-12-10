@@ -60,7 +60,9 @@ from academic_content_pipeline.moodle_categories import (
     build_exam_practice_paper_category_path,
 )
 from academic_content_pipeline.moodle_combiner import rebuild_combined_xml
-from academic_content_pipeline.pipeline_utils import compile_html_to_pdf, setup_logger
+from academic_content_pipeline.pipeline_utils import (
+    compile_html_to_pdf, format_moodle_xml, setup_logger,
+)
 from academic_content_pipeline.resource_paths import resource_path
 from academic_content_pipeline.prompt_paths import canonical_prompt_path
 from academic_content_pipeline.template_tools import (
@@ -222,6 +224,11 @@ def add_common_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--retry-limit", type=int, default=5, help="Max retry attempts per page on API/quota error.")
     parser.add_argument("--batch-size", type=int, default=5, help="Maximum pages per extraction request (default: 5); 0 processes the entire document in one batch.")
     parser.add_argument("--force", action="store_true", help="Force regeneration of existing or cached outputs.")
+    parser.add_argument(
+        "--allow-prompt-changes",
+        action="store_true",
+        help="Opt in to reusing saved results only when prompts changed and all other saved inputs still match; mixed prompt provenance is recorded.",
+    )
     parser.add_argument("--disable-ocr-cache", action="store_true", help="Disable the local OCR cache and force a fresh Mistral OCR run.")
     parser.add_argument("--bucket-name", default=None, help="GCS bucket name for remote sandbox staging.")
     parser.add_argument("--watermark-text", default="", help="Optional text overlay added to generated PDF pages.")
@@ -1050,7 +1057,10 @@ def main():
                         prompt_snapshot_path=prompt_snapshot_path,
                         force=args.force,
                         xml_chunk_size=args.xml_chunk_size,
+                        allow_prompt_changes=args.allow_prompt_changes,
                     )
+                    if extension == ".xml":
+                        translated_artifact = format_moodle_xml(translated_artifact)
                     output_parent.mkdir(parents=True, exist_ok=True)
                     output_path.write_text(translated_artifact, encoding="utf-8")
                     logger.info("Saved reviewed bilingual artifact: %s", output_path)
@@ -1093,6 +1103,7 @@ def main():
                 force_grading_profile=args.force_grading_profile,
                 default_scheme=args.default_scheme,
                 grading_policy=args.grading_policy,
+                allow_prompt_changes=args.allow_prompt_changes,
             )
             if args.input_file:
                 extractor.process_file(args.input_file, args.output_dir)
@@ -1147,6 +1158,7 @@ def main():
                 top_category=args.top_category if args.output_format == "xml" else None,
                 source_root=args.source_root if args.output_format == "xml" else None,
                 repair_invalid_xml=args.repair_invalid_xml,
+                allow_prompt_changes=args.allow_prompt_changes,
             )
             if args.input_file:
                 generator.process_file(
@@ -1180,6 +1192,7 @@ def main():
                 watermark_text=getattr(args, "watermark_text", ""),
                 header_text=getattr(args, "header_text", ""),
                 footer_text=getattr(args, "footer_text", ""),
+                allow_prompt_changes=args.allow_prompt_changes,
             )
             if args.fix_existing_html:
                 if args.resume_tutorial_review:
@@ -1233,6 +1246,7 @@ def main():
                 header_text=getattr(args, "header_text", ""),
                 footer_text=getattr(args, "footer_text", ""),
                 repair_invalid_xml=args.repair_invalid_xml,
+                allow_prompt_changes=args.allow_prompt_changes,
             )
             if args.output_format == "xml":
                 if args.category_year is not None:

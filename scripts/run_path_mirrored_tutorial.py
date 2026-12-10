@@ -149,6 +149,7 @@ def command_for_input(
     fix_tutorial: bool = False,
     existing_html: Path | None = None,
     skip_html_mathjax_validation: bool = False,
+    allow_prompt_changes: bool = False,
 ) -> List[str]:
     if render_pdf:
         command = [
@@ -213,6 +214,8 @@ def command_for_input(
         command.append("--skip-html-mathjax-validation")
     if existing_html is not None:
         command.extend(["--fix-existing-html", str(existing_html)])
+    if allow_prompt_changes:
+        command.append("--allow-prompt-changes")
     if disable_ocr_cache and input_path.suffix.lower() == ".pdf":
         command.append("--disable-ocr-cache")
     if mode == "remote":
@@ -264,6 +267,11 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument("--footer-text", default="", help="Optional repeating footer on HTML-rendered PDFs.")
     parser.add_argument("--dry-run", action="store_true", help="Print commands without running them.")
     parser.add_argument("--force", action="store_true", help="Regenerate even if a matching tutorial already exists.")
+    parser.add_argument(
+        "--allow-prompt-changes",
+        action="store_true",
+        help="Opt in to prompt-only saved tutorial-review reuse and record mixed prompt provenance.",
+    )
     parser.add_argument(
         "--generate-pdf",
         action="store_true",
@@ -381,6 +389,7 @@ def main(argv: List[str] | None = None) -> int:
             fix_tutorial=args.fix_tutorial,
             existing_html=existing_tutorial if args.fix_existing_tutorial else None,
             skip_html_mathjax_validation=args.skip_html_mathjax_validation,
+            allow_prompt_changes=args.allow_prompt_changes,
         )
         if args.dry_run:
             print(subprocess.list2cmdline(command))

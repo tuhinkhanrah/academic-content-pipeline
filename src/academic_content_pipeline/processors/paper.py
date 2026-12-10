@@ -96,9 +96,11 @@ class PaperGenerator:
         reference_papers: Optional[Dict[str, Path]] = None,
         analysis_communicator: Optional[BaseAICommunicator] = None,
         repair_invalid_xml: bool = False,
+        allow_prompt_changes: bool = False,
     ):
         self.communicator = communicator
         self.repair_invalid_xml = repair_invalid_xml
+        self.allow_prompt_changes = bool(allow_prompt_changes)
         self.analysis_communicator = analysis_communicator or communicator
         self.ocr_engine = ocr_engine or MistralOCREngine()
         self.rules_dict = rules_dict or {}
@@ -275,6 +277,7 @@ class PaperGenerator:
                     self.ocr_engine, reference_dir,
                     reference_dir / "reference_style_profile.json", reference_chapters,
                     analysis_mode=self.reference_analysis_mode,
+                    allow_prompt_changes=self.allow_prompt_changes,
                 )
             additional_prompt += reference_guidance(
                 self.reference_profile, subject_names, all_syllabi_text

@@ -8,6 +8,7 @@ from .pipeline_utils import (
     compile_html_to_pdf,
     compile_tex_to_pdf,
     fix_and_inject_moodle_xml,
+    format_moodle_xml,
     write_html_document,
 )
 
@@ -57,6 +58,7 @@ class OutputRenderer:
             resolved_category = category_path or self.category_path
             if resolved_category:
                 final_xml = set_moodle_category(final_xml, resolved_category)
+            final_xml = format_moodle_xml(final_xml)
             final_path.write_text(final_xml, encoding="utf-8")
             return final_path
 

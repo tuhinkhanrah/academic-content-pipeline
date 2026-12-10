@@ -28,12 +28,147 @@ from academic_content_pipeline.content_processors import (
 from academic_content_pipeline.mistral_ocr import MistralOCREngine, OCRResult
 from academic_content_pipeline.moodle_categories import build_category_path
 from academic_content_pipeline.artifact_translator import translate_assessment_artifact
+from academic_content_pipeline.processors.question_requests import (
+    QuestionRequestSession,
+)
 from academic_content_pipeline.chapter_sources import load_chapter_text
 import academic_content_pipeline.unified_pipeline as unified_pipeline
 from academic_content_pipeline.unified_pipeline import main as pipeline_main
 
 
 class QuestionGenerationOutputDirTests(unittest.TestCase):
+    def test_question_master_prompt_only_reuse_requires_opt_in_and_matching_inputs(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            calls = []
+
+            class Communicator:
+                model_name = "test-model"
+
+                def generate(self, **kwargs):
+                    calls.append(kwargs)
+                    return f"generated-{len(calls)}"
+
+            generator = SimpleNamespace(
+                communicator=Communicator(),
+                translate_to=["bengali"],
+                output_format="pdf",
+                pdf_engine="html",
+                tags="",
+                difficulty_mix=None,
+                separate_by_question_type=False,
+                num_papers=1,
+                force_overwrite=False,
+                allow_prompt_changes=False,
+            )
+
+            def generate(prompt_text, prompt_hash, request_context):
+                request = QuestionRequestSession(
+                    generator=generator,
+                    input_file=root / "chapter.md",
+                    paper_dir=root,
+                    prompt_dir=root / "prompts",
+                    master_cache_dir=root / "masters",
+                    generation_question_count=1,
+                    markdown_text="unchanged chapter",
+                    paper_header="",
+                    question_type_contract="",
+                    question_count_contract="",
+                    system_instruction="unchanged system",
+                    validate_generated_xml=lambda artifact, _count: artifact,
+                    prompt_sha256={"request_template": prompt_hash},
+                    request_context=request_context,
+                )
+                with patch(
+                    "academic_content_pipeline.processors.question_requests.load_prompt_template",
+                    return_value=prompt_text,
+                ):
+                    return request.generate(
+                        ["english"], "chapter_english", "english_master"
+                    )
+
+            self.assertEqual(
+                generate("old request", "old", {"scoring": "same"}),
+                "generated-1",
+            )
+            generator.allow_prompt_changes = True
+            self.assertEqual(
+                generate("new request", "new", {"scoring": "same"}),
+                "generated-1",
+            )
+            self.assertEqual(len(calls), 1)
+            cache_path = root / "masters" / "chapter_english.json"
+            cache = json.loads(cache_path.read_text(encoding="utf-8"))
+            self.assertEqual(cache["prompt_sha256"], {"request_template": "old"})
+            self.assertEqual(
+                cache["active_prompt_sha256"], {"request_template": "new"}
+            )
+            self.assertEqual(len(cache["prompt_change_history"]), 1)
+
+            self.assertEqual(
+                generate(
+                    "changed scoring",
+                    "newer",
+                    {"scoring": "changed"},
+                ),
+                "generated-2",
+            )
+            self.assertEqual(len(calls), 2)
+
+    def test_question_master_prompt_cache_remains_strict_by_default(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            calls = []
+
+            class Communicator:
+                model_name = "test-model"
+
+                def generate(self, **kwargs):
+                    calls.append(kwargs)
+                    return f"generated-{len(calls)}"
+
+            generator = SimpleNamespace(
+                communicator=Communicator(),
+                translate_to=["hindi"],
+                output_format="pdf",
+                pdf_engine="html",
+                tags="",
+                difficulty_mix=None,
+                separate_by_question_type=False,
+                num_papers=1,
+                force_overwrite=False,
+                allow_prompt_changes=False,
+            )
+
+            def generate(prompt_text, prompt_hash):
+                request = QuestionRequestSession(
+                    generator,
+                    root / "chapter.md",
+                    root,
+                    root / "prompts",
+                    root / "masters",
+                    1,
+                    "same source",
+                    "",
+                    "",
+                    "",
+                    system_instruction="same system",
+                    validate_generated_xml=lambda artifact, _count: artifact,
+                    prompt_sha256={"template": prompt_hash},
+                    request_context={"scoring": "same"},
+                )
+                with patch(
+                    "academic_content_pipeline.processors.question_requests.load_prompt_template",
+                    return_value=prompt_text,
+                ):
+                    return request.generate(
+                        ["english"], "chapter_english", "english_master"
+                    )
+
+            generate("first prompt", "first")
+            generate("second prompt", "second")
+            self.assertEqual(len(calls), 2)
+
     def test_separate_generated_types_finalize_custom_grading_and_reuse_valid_outputs(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
@@ -130,6 +265,92 @@ class QuestionGenerationOutputDirTests(unittest.TestCase):
                 prompt_snapshot_path=snapshot,
             )
             self.assertEqual(translated, recovered)
+
+    def test_translation_chunk_reuses_only_prompt_changes_and_records_origin(self):
+        source = (
+            '<quiz><question type="multichoice"><name><text>One</text></name>'
+            '<questiontext><text>Original</text></questiontext>'
+            '<answer fraction="100"><text>A</text></answer></question></quiz>'
+        )
+        changed_source = source.replace("Original", "Different")
+        responses = []
+
+        def generate(**kwargs):
+            responses.append(kwargs)
+            return (
+                changed_source.replace("Different", "Different translated")
+                if len(responses) > 1
+                else source.replace("Original", "Original translated")
+            )
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            prompt_dir = root / "translator"
+            prompt_dir.mkdir()
+            template = prompt_dir / "xml.md"
+            system = prompt_dir / "system.md"
+            template.write_text(
+                "Translate {target_language}: {source_artifact}",
+                encoding="utf-8",
+            )
+            system.write_text("System prompt v1", encoding="utf-8")
+            snapshot = root / "translation.md"
+            communicator = SimpleNamespace(generate=generate, model_name="test")
+            with patch(
+                "academic_content_pipeline.artifact_translator.TRANSLATOR_PROMPT_DIR",
+                prompt_dir,
+            ):
+                original_translation = translate_assessment_artifact(
+                    communicator,
+                    source,
+                    "bengali",
+                    "xml",
+                    output_filename="translated.xml",
+                    prompt_snapshot_path=snapshot,
+                )
+                template.write_text(
+                    "Revised translation {target_language}: {source_artifact}",
+                    encoding="utf-8",
+                )
+                reused_translation = translate_assessment_artifact(
+                    SimpleNamespace(
+                        generate=lambda **kwargs: self.fail(
+                            "prompt-only cache should be reused"
+                        ),
+                        model_name="test",
+                    ),
+                    source,
+                    "bengali",
+                    "xml",
+                    output_filename="translated.xml",
+                    prompt_snapshot_path=snapshot,
+                    allow_prompt_changes=True,
+                )
+                self.assertEqual(reused_translation, original_translation)
+                self.assertEqual(len(responses), 1)
+                cache_path = (
+                    snapshot.parent
+                    / "translation_chunks"
+                    / "translated.xml.part_001.json"
+                )
+                cache = json.loads(cache_path.read_text(encoding="utf-8"))
+                self.assertEqual(len(cache["prompt_change_history"]), 1)
+                self.assertNotEqual(
+                    cache["result_prompt_sha256"],
+                    cache["active_prompt_sha256"],
+                )
+
+                changed_result = translate_assessment_artifact(
+                    communicator,
+                    changed_source,
+                    "bengali",
+                    "xml",
+                    output_filename="translated.xml",
+                    prompt_snapshot_path=snapshot,
+                    allow_prompt_changes=True,
+                )
+                self.assertIn("Different translated", changed_result)
+                self.assertEqual(len(responses), 2)
 
     def test_invalid_xml_and_grading_are_retried_before_output(self):
         with tempfile.TemporaryDirectory() as temporary_directory:

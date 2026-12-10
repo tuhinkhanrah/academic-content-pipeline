@@ -19,6 +19,8 @@ import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 import xml.etree.ElementTree as ET
+from xml.dom import Node, minidom
+from xml.parsers.expat import ExpatError
 
 from .resource_paths import resource_path
 from .grading_rules import moodle_grading_instructions
@@ -733,6 +735,43 @@ def extract_clean_question_nodes_with_status(raw_text: str) -> Tuple[List[str], 
 # =======================================================================
 # Moodle XML Validation and Base64 Embedding Injection
 # =======================================================================
+
+def format_moodle_xml(xml: str) -> str:
+    """Indent XML structure without modifying Moodle text or file payloads."""
+    try:
+        document = minidom.parseString(xml)
+    except ExpatError as exc:
+        raise ValueError("Cannot format malformed Moodle XML.") from exc
+    if document.documentElement.tagName != "quiz":
+        raise ValueError("Moodle XML root must be <quiz>.")
+
+    def indent(element: minidom.Element, depth: int) -> None:
+        if element.tagName in {"text", "file"} or element.getAttribute("xml:space") == "preserve":
+            return
+        children = list(element.childNodes)
+        if not children or any(
+            child.nodeType == Node.CDATA_SECTION_NODE
+            or (child.nodeType == Node.TEXT_NODE and child.data.strip())
+            for child in children
+        ):
+            return
+        for child in children:
+            if child.nodeType == Node.TEXT_NODE:
+                element.removeChild(child)
+                child.unlink()
+                continue
+            element.insertBefore(document.createTextNode("\n" + "  " * (depth + 1)), child)
+            if child.nodeType == Node.ELEMENT_NODE:
+                indent(child, depth + 1)
+        if element.childNodes:
+            element.appendChild(document.createTextNode("\n" + "  " * depth))
+
+    try:
+        indent(document.documentElement, 0)
+        return document.toxml(encoding="UTF-8").decode("UTF-8").replace("?>", "?>\n", 1) + "\n"
+    finally:
+        document.unlink()
+
 
 def fix_and_inject_moodle_xml(raw_xml: str, image_map: Dict[str, str]) -> str:
     """

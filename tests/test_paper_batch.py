@@ -417,6 +417,36 @@ class PaperBatchTests(unittest.TestCase):
         (root / "syllabus.md").write_text("Test syllabus", encoding="utf-8")
         return spec_path
 
+    def test_prompt_change_resume_preserves_interrupted_response_origin(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            spec = self.make_inputs(root)
+            prompt_root = root / "prompts"
+            prompt = prompt_root / "commands/generate-paper/paper_request.md"
+            prompt.parent.mkdir(parents=True)
+            prompt.write_text("original", encoding="utf-8")
+            output = root / "out"
+            with patch("academic_content_pipeline.paper_batch.PROMPT_ROOT", prompt_root):
+                with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                    PaperBatchRunner(FakePaperGenerator(
+                        ["saved response"], fail_after_saving_response=True
+                    )).run(spec, output)
+                checkpoint = output / "sample_exam_english_batch_generation.json"
+                original = json.loads(checkpoint.read_text(encoding="utf-8"))
+                old_prompts = original["configuration"]["prompt_sha256"]
+                origin = original["items"][0]["attempts"][0]["response_provenance"]
+                self.assertEqual(next(iter(origin.values()))[0]["prompt_sha256"], old_prompts)
+                prompt.write_text("changed", encoding="utf-8")
+                generator = FakePaperGenerator([])
+                generator.allow_prompt_changes = True
+                PaperBatchRunner(generator).run(spec, output, resume=True)
+                updated = json.loads(checkpoint.read_text(encoding="utf-8"))
+                self.assertEqual(generator.calls[0]["raw_response_override"], "saved response")
+                self.assertEqual(
+                    updated["items"][0]["attempts"][0]["response_provenance"], origin
+                )
+                self.assertEqual(updated["prompt_change_history"][0]["old_prompts"]["prompt_sha256"], old_prompts)
+
     def test_resume_rejects_changed_prompt_but_keeps_legacy_checkpoint_compatible(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
@@ -433,6 +463,35 @@ class PaperBatchTests(unittest.TestCase):
                     PaperBatchRunner(FakePaperGenerator([])).run(spec, output, resume=True)
 
                 manifest_path = output / "sample_exam_english_batch_generation.json"
+                output_bytes = paths[0].read_bytes()
+                prompt_only_generator = FakePaperGenerator([])
+                prompt_only_generator.allow_prompt_changes = True
+                self.assertEqual(
+                    PaperBatchRunner(prompt_only_generator).run(
+                        spec, output, resume=True
+                    ),
+                    paths,
+                )
+                self.assertEqual(paths[0].read_bytes(), output_bytes)
+                prompt_changed_manifest = json.loads(
+                    manifest_path.read_text(encoding="utf-8")
+                )
+                self.assertEqual(
+                    len(prompt_changed_manifest["prompt_change_history"]), 1
+                )
+                self.assertTrue(
+                    prompt_changed_manifest["items"][0]["prompt_provenance"]
+                )
+                (root / "syllabus.md").write_text(
+                    "Changed syllabus", encoding="utf-8"
+                )
+                with self.assertRaisesRegex(ValueError, "settings differ"):
+                    PaperBatchRunner(prompt_only_generator).run(
+                        spec, output, resume=True
+                    )
+                (root / "syllabus.md").write_text(
+                    "Test syllabus", encoding="utf-8"
+                )
                 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
                 manifest["configuration"].pop("prompt_sha256")
                 manifest["configuration_sha256"] = hashlib.sha256(
@@ -1706,7 +1765,7 @@ class PaperBatchTests(unittest.TestCase):
             self.assertIn("[ch001-unit-one] Unit One: 1 question(s)", generator.calls[0]["additional_prompt"])
             self.assertIn("[ch002-unit-two] Unit Two: 1 question(s)", generator.calls[0]["additional_prompt"])
             question_names = [
-                " ".join(question.find("name").itertext())
+                question.findtext("name/text")
                 for question in ET.parse(results[0]).getroot()
                 if question.tag == "question"
             ]

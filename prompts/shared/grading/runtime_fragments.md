@@ -116,6 +116,11 @@ Read the entire OCR text, including introductory instructions and instructions
 at the start of each subject or section, before deciding whether marks are given.
 Look for full, incorrect, unanswered and partial-credit marks, including rules
 described in words rather than numerical signs.
+An unsigned "Wrong Marks : N" denotes a deduction of N marks: express it as
+incorrect -N in the scheme, while copying the source wording verbatim in
+evidence. Do not infer the unanswered mark or response format from that field.
+For simple rules, express stated marks as "correct N, incorrect N, unanswered N",
+omitting any unstated fields; retain the response format when explicitly stated.
 
 Return one entry for each distinct rule and scope, not one entry per question.
 Identify the subject, section/category, and question range(s) for each rule.

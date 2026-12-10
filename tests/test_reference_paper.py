@@ -347,6 +347,52 @@ class ReferencePaperTests(unittest.TestCase):
                     "prompt_sha256", json.loads(cache.read_text(encoding="utf-8"))["identity"]
                 )
 
+    def test_opt_in_reference_prompt_reuse_records_original_batch_provenance(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            paper = root / "paper.md"
+            paper.write_text("# Physics\n1. A circuit question.", encoding="utf-8")
+            prompt_root = root / "prompts"
+            prompt = prompt_root / "commands/generate-paper/reference_runtime.md"
+            prompt.parent.mkdir(parents=True)
+            original_prompt = (
+                Path(__file__).resolve().parents[1]
+                / "prompts/commands/generate-paper/reference_runtime.md"
+            ).read_text(encoding="utf-8")
+            prompt.write_text(original_prompt, encoding="utf-8")
+            communicator = ReferenceCommunicator()
+            cache = root / "profile.json"
+            with patch("academic_content_pipeline.reference_paper.PROMPT_ROOT", prompt_root), \
+                    patch("academic_content_pipeline.prompt_sections.PROMPT_ROOT", prompt_root):
+                prepare_reference(paper, ["Physics"], communicator, None, root, cache)
+                original_batch_prompt = json.loads(cache.read_text(encoding="utf-8"))[
+                    "batch_prompt_sha256"
+                ][0]
+                prompt.write_text(
+                    original_prompt + "\n<!-- changed prompt -->\n",
+                    encoding="utf-8",
+                )
+                prepare_reference(
+                    paper, ["Physics"], communicator, None, root, cache,
+                    allow_prompt_changes=True,
+                )
+                self.assertEqual(len(communicator.calls), 1)
+                updated = json.loads(cache.read_text(encoding="utf-8"))
+                self.assertEqual(
+                    updated["batch_prompt_sha256"][0], original_batch_prompt
+                )
+                self.assertEqual(len(updated["prompt_change_history"]), 1)
+
+                paper.write_text(
+                    "# Physics\n1. A different circuit question.",
+                    encoding="utf-8",
+                )
+                prepare_reference(
+                    paper, ["Physics"], communicator, None, root, cache,
+                    allow_prompt_changes=True,
+                )
+                self.assertEqual(len(communicator.calls), 2)
+
     def test_pdf_reference_inputs_and_xml_rejected(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)

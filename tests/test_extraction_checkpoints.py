@@ -1,5 +1,6 @@
 import json
 import hashlib
+import copy
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
@@ -363,7 +364,10 @@ class ExtractionCheckpointTests(unittest.TestCase):
             self.assertIsNone(extractor.grading_profile_markdown)
             self.assertNotIn("grading_profile_markdown_sha256", extractor._checkpoint_configuration())
 
-    def make_extractor(self, communicator, *, resume=False, replace_pages=None):
+    def make_extractor(
+        self, communicator, *, resume=False, replace_pages=None,
+        allow_prompt_changes=False,
+    ):
         return QuestionPaperExtractor(
             communicator=communicator,
             page_check_communicator=FakePageChecker(),
@@ -372,6 +376,7 @@ class ExtractionCheckpointTests(unittest.TestCase):
             rate_limit_delay=0,
             resume=resume,
             replace_pages=replace_pages,
+            allow_prompt_changes=allow_prompt_changes,
         )
 
     def run_file(self, extractor, pdf_path, output_dir):
@@ -1064,6 +1069,62 @@ class ExtractionCheckpointTests(unittest.TestCase):
             self.assertEqual(manifest["status"], "completed")
             self.assertTrue(all(batch["status"] == "completed" for batch in manifest["batches"]))
 
+    def test_prompt_only_resume_records_provenance_without_rewriting_completed_output(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            pdf_path = root / "paper.pdf"
+            pdf_path.write_bytes(b"test pdf")
+            output_dir = root / "output"
+            output_path = self.run_file(
+                self.make_extractor(FakeCommunicator()), pdf_path, output_dir
+            )
+            original_xml = output_path.read_bytes()
+            manifest_path = output_dir / "paper_english.extract.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            changed_configuration = copy.deepcopy(manifest["configuration"])
+            changed_configuration["prompt_sha256"]["extraction_runtime"] = "new-prompt"
+
+            strict = self.make_extractor(FakeCommunicator(), resume=True)
+            with patch.object(
+                strict, "_checkpoint_configuration",
+                return_value=changed_configuration,
+            ):
+                with self.assertRaisesRegex(ValueError, "settings differ"):
+                    self.run_file(strict, pdf_path, output_dir)
+
+            allowed = self.make_extractor(
+                FakeCommunicator(), resume=True, allow_prompt_changes=True
+            )
+            with patch.object(
+                allowed, "_checkpoint_configuration",
+                return_value=changed_configuration,
+            ):
+                self.assertEqual(
+                    self.run_file(allowed, pdf_path, output_dir), output_path
+                )
+            self.assertEqual(output_path.read_bytes(), original_xml)
+            updated = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(updated["prompt_change_history"]), 1)
+            self.assertNotEqual(
+                updated["prompt_change_history"][0]["old_prompts"],
+                updated["prompt_change_history"][0]["new_prompts"],
+            )
+            self.assertTrue(
+                all(batch.get("prompt_provenance") for batch in updated["batches"])
+            )
+
+            structural_change = copy.deepcopy(changed_configuration)
+            structural_change["languages"] = ["hindi"]
+            rejected = self.make_extractor(
+                FakeCommunicator(), resume=True, allow_prompt_changes=True
+            )
+            with patch.object(
+                rejected, "_checkpoint_configuration",
+                return_value=structural_change,
+            ):
+                with self.assertRaisesRegex(ValueError, "settings differ"):
+                    self.run_file(rejected, pdf_path, output_dir)
+
     def test_empty_question_batch_completes_and_preserves_other_questions(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
@@ -1329,6 +1390,32 @@ class ExtractionCheckpointTests(unittest.TestCase):
                         self.run_file(self.make_extractor(communicator, resume=True), pdf_path, output_dir)
                     self.assertFalse(communicator.calls)
                     self.assertEqual(output_path.read_bytes(), original_output)
+
+    def test_offline_repair_checkpoint_guards(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source = root / "paper.pdf"
+            source.write_bytes(b"test pdf")
+            output_dir = root / "output"
+            output_path = self.run_file(self.make_extractor(FakeCommunicator()), source, output_dir)
+            manifest_path = output_dir / "paper_english.extract.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            original_output = output_path.read_bytes()
+
+            pending = dict(manifest, status="offline_repair_pending")
+            manifest_path.write_text(json.dumps(pending), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Offline extraction repair was interrupted"):
+                self.run_file(self.make_extractor(FakeCommunicator(), resume=True), source, output_dir)
+
+            repaired = dict(manifest, offline_repairs=[{"operation": "reviewed-policy-regrade"}])
+            manifest_path.write_text(json.dumps(repaired), encoding="utf-8")
+            for options in ({"resume": True}, {"replace_pages": [1, 1]}):
+                with self.subTest(options=options):
+                    communicator = FakeCommunicator()
+                    with self.assertRaisesRegex(ValueError, "regraded offline"):
+                        self.run_file(self.make_extractor(communicator, **options), source, output_dir)
+                    self.assertFalse(communicator.calls)
+            self.assertEqual(output_path.read_bytes(), original_output)
 
     def test_replace_pages_replaces_only_the_selected_checkpoint_batch(self):
         with tempfile.TemporaryDirectory() as temporary_directory:

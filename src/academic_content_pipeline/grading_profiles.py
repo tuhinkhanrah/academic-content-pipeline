@@ -450,7 +450,8 @@ def generate_profile(
         instructions += (
             "\nFor simple scoring, format the scheme as comma-separated fields "
             "`correct N, incorrect N, unanswered N`, omitting any unstated field. "
-            "Do not infer a sign or value, and cite the exact supporting text. "
+            "Apply the stated Wrong Marks deduction convention, do not invent other "
+            "signs or values, and cite the exact supporting text. "
             "For conditional or special rules preserve the full rule instead."
         )
     response = ""

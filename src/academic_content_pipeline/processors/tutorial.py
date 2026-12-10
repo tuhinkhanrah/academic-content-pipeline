@@ -26,6 +26,10 @@ from ..tutorial_quality import (
     validate_tutorial_blocks_preserved,
 )
 from ..prompt_sections import prompt_section
+from ..prompt_change_provenance import (
+    prompt_change_event,
+    prompt_only_configuration_change,
+)
 from ..output_renderers import OutputRenderer
 from ..pipeline_utils import (
     build_language_instructions, load_prompt_template, unique_image_items, write_prompt_snapshot,
@@ -134,6 +138,7 @@ class TutorialGenerator:
         review_tutorial: bool = False,
         fix_tutorial: bool = False,
         skip_html_mathjax_validation: bool = False,
+        allow_prompt_changes: bool = False,
     ):
         self.communicator = communicator
         self.ocr_engine = ocr_engine
@@ -149,6 +154,7 @@ class TutorialGenerator:
         self.review_tutorial = review_tutorial or fix_tutorial
         self.fix_tutorial = fix_tutorial
         self.skip_html_mathjax_validation = skip_html_mathjax_validation
+        self.allow_prompt_changes = bool(allow_prompt_changes)
         if self.skip_html_mathjax_validation and self.pdf_engine == "html":
             logger.warning(
                 "Tutorial MathJax translated-text validation and automatic math repair are disabled; "
@@ -597,15 +603,78 @@ class TutorialGenerator:
             "standard": self.standards,
             "languages": self.languages,
             "page_range": list(self.page_range) if self.page_range is not None else None,
+            "review_settings": {
+                "pdf_engine": self.pdf_engine,
+                "skip_html_mathjax_validation": self.skip_html_mathjax_validation,
+                "fix_tutorial": self.fix_tutorial,
+            },
         }
+        review_instruction = self._build_review_instruction(
+            items=items, include_fix_workflow=True
+        )
+        current_prompt_fingerprints = {
+            "review_system_instruction": hashlib.sha256(
+                review_instruction.encode("utf-8")
+            ).hexdigest()
+        }
+        checkpoint_context["prompt_sha256"] = current_prompt_fingerprints
         resume = None
         if resume_review is not None:
             checkpoint_path = Path(resume_review).resolve()
             checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-            if not isinstance(checkpoint, dict) or any(
-                checkpoint.get(key) != value for key, value in checkpoint_context.items()
-            ):
+            if not isinstance(checkpoint, dict):
                 raise ValueError("Tutorial resume checkpoint does not match the current source, HTML, or review settings.")
+            saved_context = {
+                key: value
+                for key, value in checkpoint.items()
+                if key in checkpoint_context
+            }
+            saved_active_prompt = checkpoint.get("active_prompt_sha256")
+            if isinstance(saved_active_prompt, dict):
+                saved_context["prompt_sha256"] = saved_active_prompt
+            if saved_context != checkpoint_context:
+                if (
+                    self.allow_prompt_changes
+                    and prompt_only_configuration_change(
+                        saved_context,
+                        checkpoint_context,
+                    )
+                ):
+                    event = prompt_change_event(
+                        "tutorial-review-resume",
+                        saved_context,
+                        checkpoint_context,
+                    )
+                    history = list(checkpoint.get("prompt_change_history", []))
+                    history.append(event)
+                    checkpoint_context["prompt_change_history"] = history
+                    checkpoint_context["active_prompt_sha256"] = (
+                        current_prompt_fingerprints
+                    )
+                    checkpoint["prompt_change_history"] = history
+                    checkpoint["active_prompt_sha256"] = current_prompt_fingerprints
+                    write_text_atomically(
+                        checkpoint_path,
+                        json.dumps(checkpoint, ensure_ascii=False, indent=2)
+                        + "\n",
+                    )
+                    logger.warning(
+                        "Resuming tutorial review with a new prompt; the saved findings "
+                        "retain their original prompt provenance."
+                    )
+                elif "prompt_sha256" not in checkpoint:
+                    logger.warning(
+                        "Resuming a legacy tutorial review checkpoint without prompt "
+                        "fingerprints; its original review prompt cannot be verified."
+                    )
+                    if any(
+                        checkpoint.get(key) != value
+                        for key, value in checkpoint_context.items()
+                        if key not in {"prompt_sha256", "review_settings"}
+                    ):
+                        raise ValueError("Tutorial resume checkpoint does not match the current source, HTML, or review settings.")
+                else:
+                    raise ValueError("Tutorial resume checkpoint does not match the current source, HTML, or review settings.")
             report_name = checkpoint.get("report")
             if not isinstance(report_name, str) or Path(report_name).name != report_name or not report_name.endswith(".json"):
                 raise ValueError("Invalid tutorial resume checkpoint report path.")

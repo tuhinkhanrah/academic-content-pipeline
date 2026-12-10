@@ -225,6 +225,7 @@ def command_for_pdf(
     batch_size: int = 5,
     force: bool = False,
     resume: bool = False,
+    allow_prompt_changes: bool = False,
     replace_pages: list[int] | None = None,
     disable_ocr_cache: bool = False,
     bucket_name: str | None = None,
@@ -283,6 +284,8 @@ def command_for_pdf(
             cmd.append("--force-grading-profile")
     if resume:
         cmd.append("--resume")
+    if allow_prompt_changes:
+        cmd.append("--allow-prompt-changes")
     if replace_pages:
         cmd.extend(["--replace-pages", str(replace_pages[0]), str(replace_pages[1])])
     if disable_ocr_cache:
@@ -339,6 +342,11 @@ def main(argv: List[str] | None = None) -> int:
         help="Rebuild hierarchical combined Moodle XML after successful extraction.",
     )
     parser.add_argument("--resume", action="store_true", help="Resume extraction from per-PDF batch checkpoints.")
+    parser.add_argument(
+        "--allow-prompt-changes",
+        action="store_true",
+        help="Opt in to prompt-only checkpoint reuse and record mixed prompt provenance.",
+    )
     parser.add_argument(
         "--replace-pages",
         type=int,
@@ -462,6 +470,7 @@ def main(argv: List[str] | None = None) -> int:
             batch_size=args.batch_size,
             force=args.force,
             resume=args.resume,
+            allow_prompt_changes=args.allow_prompt_changes,
             replace_pages=args.replace_pages,
             disable_ocr_cache=args.disable_ocr_cache,
             bucket_name=args.bucket_name,

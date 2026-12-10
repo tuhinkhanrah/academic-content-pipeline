@@ -19,8 +19,11 @@ from ..chapter_output_integrity import check_chapter_records
 from ..chapter_sources import record_chapter_outputs
 from ..grading_rules import validate_single_choice_xml
 from ..moodle_categories import remove_moodle_categories
-from ..pipeline_utils import fix_and_inject_moodle_xml, load_prompt_template, write_prompt_snapshot
-from ..prompt_sections import prompt_fragment
+from ..pipeline_utils import (
+    fix_and_inject_moodle_xml, format_moodle_xml, load_prompt_template, write_prompt_snapshot,
+)
+from ..prompt_change_provenance import prompt_change_event
+from ..prompt_sections import prompt_fingerprints, prompt_fragment
 from .question_requests import QuestionRequestSession
 from .question_types import build_question_type_contract, parse_adaptive_question_type_plan
 from .shared import build_generated_output_stem, write_json_atomically, write_text_atomically
@@ -109,6 +112,13 @@ class _SeparateTypeRun:
                 )
         reused_adaptive_manifest = False
         previous_adaptive_manifest: Dict[str, Any] = {}
+        allocation_prompt_sha256 = prompt_fingerprints({
+            "question_type_allocation": PROMPTS_DIR
+            / "commands/generate-questions/question_type_allocation.md",
+            "assessment_runtime": PROMPTS_DIR
+            / "shared/assessment/runtime_fragments.md",
+        })
+        allocation_prompt_changed = False
         if (
             adaptive_type_profile
             and adaptive_manifest_path is not None
@@ -165,6 +175,31 @@ class _SeparateTypeRun:
                 if saved_manifest.get("translate_to") != translations:
                     mismatches.append(
                         f"translations: checkpoint={saved_manifest.get('translate_to')!r}, current={translations!r}"
+                    )
+                saved_allocation_prompts = saved_manifest.get(
+                    "active_allocation_prompt_sha256",
+                    saved_manifest.get("allocation_prompt_sha256"),
+                )
+                if saved_allocation_prompts is not None:
+                    allocation_prompt_changed = (
+                        saved_allocation_prompts != allocation_prompt_sha256
+                    )
+                    can_allow_prompt_change = (
+                        generator.allow_prompt_changes
+                        and isinstance(saved_allocation_prompts, dict)
+                        and saved_allocation_prompts.keys()
+                        == allocation_prompt_sha256.keys()
+                        and allocation_prompt_changed
+                        and not mismatches
+                    )
+                    if allocation_prompt_changed and not can_allow_prompt_change:
+                        mismatches.append(
+                            "adaptive question-type allocation prompt fingerprint"
+                        )
+                elif "output_integrity" in saved_manifest:
+                    logger.warning(
+                        "Adaptive checkpoint has no allocation prompt fingerprint; "
+                        "its original prompt cannot be verified."
                     )
                 if saved_source_digest is not None and saved_source_digest != source_digest:
                     mismatches.append(
@@ -330,6 +365,26 @@ class _SeparateTypeRun:
             existing_records = {} if generator.force_overwrite else check_chapter_records(
                 paper_dir, previous_adaptive_manifest, expected_outputs,
             )
+            output_prompt_provenance = (
+                previous_adaptive_manifest.get(
+                    "output_prompt_provenance", {}
+                )
+                if reused_adaptive_manifest
+                else {}
+            )
+            for name in existing_records:
+                output_prompt_provenance.setdefault(
+                    name,
+                    {
+                        "allocation_prompt_sha256": previous_adaptive_manifest.get(
+                            "allocation_prompt_sha256"
+                        ),
+                        "generation_prompt_sha256": previous_adaptive_manifest.get(
+                            "generation_prompt_sha256"
+                        ),
+                        "source": "reused-existing-output",
+                    },
+                )
             adaptive_manifest = {
                 "status": "in_progress",
                 "target_questions": generation_question_count,
@@ -372,7 +427,40 @@ class _SeparateTypeRun:
                 "source_sha256": hashlib.sha256(
                     markdown_text.encode("utf-8")
                 ).hexdigest(),
+                "allocation_prompt_sha256": (
+                    previous_adaptive_manifest.get(
+                        "allocation_prompt_sha256",
+                        allocation_prompt_sha256,
+                    )
+                    if reused_adaptive_manifest
+                    else allocation_prompt_sha256
+                ),
+                "active_allocation_prompt_sha256": allocation_prompt_sha256,
+                "generation_prompt_sha256": self.request_session.prompt_sha256,
+                "output_prompt_provenance": output_prompt_provenance,
+                "prompt_change_history": (
+                    previous_adaptive_manifest.get(
+                        "prompt_change_history", []
+                    )
+                    if reused_adaptive_manifest
+                    else []
+                ),
             }
+            if allocation_prompt_changed and reused_adaptive_manifest:
+                adaptive_manifest["prompt_change_history"].append(
+                    prompt_change_event(
+                        "adaptive-question-plan-reuse",
+                        {
+                            "prompt_sha256": previous_adaptive_manifest.get(
+                                "active_allocation_prompt_sha256",
+                                previous_adaptive_manifest.get(
+                                    "allocation_prompt_sha256"
+                                ),
+                            )
+                        },
+                        {"prompt_sha256": allocation_prompt_sha256},
+                    )
+                )
             write_json_atomically(
                 adaptive_manifest_path,
                 adaptive_manifest,
@@ -420,6 +508,18 @@ class _SeparateTypeRun:
             )
             adaptive_manifest["completed_files"] = list(records)
             adaptive_manifest["output_integrity"] = records
+            provenance = adaptive_manifest.setdefault(
+                "output_prompt_provenance", {}
+            )
+            for name in records:
+                if name in rendered_names:
+                    provenance[name] = {
+                        "allocation_prompt_sha256": adaptive_manifest.get(
+                            "allocation_prompt_sha256"
+                        ),
+                        "generation_prompt_sha256": request_session.prompt_sha256,
+                        "source": "generated-output",
+                    }
             write_json_atomically(
                 adaptive_manifest_path,
                 adaptive_manifest,
@@ -577,10 +677,18 @@ class _SeparateTypeRun:
                     master_cache_dir
                     / f"{translated_stem}.translation.json"
                 )
-                if handler.output_is_valid(translated_path):
+                existing_translation_valid = handler.output_is_valid(
+                    translated_path
+                )
+                if existing_translation_valid and (
+                    not generator.allow_prompt_changes
+                    or not metadata_path.is_file()
+                ):
                     all_output_paths.append(translated_path)
                     continue
                 cached_translation = False
+                cached_translation_prompt_change = False
+                translation_metadata = None
                 if (
                     not generator.force_overwrite
                     and request_session.master_cache_key is not None
@@ -591,6 +699,7 @@ class _SeparateTypeRun:
                     metadata = json.loads(
                         metadata_path.read_text(encoding="utf-8")
                     )
+                    translation_metadata = metadata
                     if (
                         metadata.get("master_cache_key") == request_session.master_cache_key
                         and metadata.get("target_language")
@@ -609,7 +718,56 @@ class _SeparateTypeRun:
                             )
                         except ET.ParseError:
                             cached_translation = False
+                    cached_translation_prompt_change = bool(
+                        not cached_translation
+                        and generator.allow_prompt_changes
+                        and request_session.master_request_provenance is not None
+                        and metadata.get("request_identity_sha256")
+                        == request_session.master_request_provenance.get(
+                            "request_identity_sha256"
+                        )
+                        and isinstance(
+                            metadata.get("result_prompt_sha256"), dict
+                        )
+                        and metadata.get("result_prompt_sha256")
+                        != request_session.master_request_provenance.get(
+                            "prompt_sha256"
+                        )
+                        and metadata.get("result_prompt_sha256", {}).keys()
+                        == request_session.master_request_provenance.get(
+                            "prompt_sha256", {}
+                        ).keys()
+                    )
+                    cached_translation = (
+                        cached_translation or cached_translation_prompt_change
+                    )
                 if cached_translation:
+                    if cached_translation_prompt_change and translation_metadata:
+                        translation_metadata.setdefault(
+                            "prompt_change_history", []
+                        ).append(
+                            prompt_change_event(
+                                "adaptive-question-translation-cache-reuse",
+                                {
+                                    "prompt_sha256": translation_metadata.get(
+                                        "result_prompt_sha256"
+                                    )
+                                },
+                                {
+                                    "prompt_sha256": request_session
+                                    .master_request_provenance["prompt_sha256"]
+                                },
+                            )
+                        )
+                        write_json_atomically(metadata_path, translation_metadata)
+                        logger.warning(
+                            "Reusing an adaptive question translation from an older prompt; "
+                            "provenance retained in %s.",
+                            metadata_path,
+                        )
+                    all_output_paths.append(translated_path)
+                    continue
+                if existing_translation_valid:
                     all_output_paths.append(translated_path)
                     continue
 
@@ -622,6 +780,7 @@ class _SeparateTypeRun:
                     prompt_snapshot_path=prompt_dir
                     / f"{translated_stem}_translation_prompt.md",
                     force=generator.force_overwrite,
+                    allow_prompt_changes=generator.allow_prompt_changes,
                 )
                 handler.require_type_count(translated, "translated output")
                 all_output_paths.append(
@@ -643,6 +802,17 @@ class _SeparateTypeRun:
                             {
                                 "master_cache_key": request_session.master_cache_key,
                                 "target_language": target_language.casefold(),
+                                **(
+                                    request_session.master_request_provenance or {}
+                                ),
+                                "result_prompt_sha256": (
+                                    request_session.master_request_provenance.get(
+                                        "prompt_sha256"
+                                    )
+                                    if request_session.master_request_provenance
+                                    else None
+                                ),
+                                "prompt_change_history": [],
                             },
                             ensure_ascii=False,
                         ),
@@ -722,7 +892,9 @@ class _TypeArtifactHandler:
         elif valid and grading_policies(paper_spec):
             root = ET.parse(path).getroot()
             finalized = finalize_generated_grading(root, paper_spec)
-            valid = ET.tostring(root) == ET.tostring(finalized)
+            valid = format_moodle_xml(ET.tostring(root, encoding="unicode")) == format_moodle_xml(
+                ET.tostring(finalized, encoding="unicode")
+            )
         return valid
 
     def save_failed_type_artifact(
@@ -917,9 +1089,20 @@ class _TypeArtifactHandler:
                     "prompt_sha256": chunk_request_keys[
                         chunk_cache_path
                     ],
+                    "request_identity_sha256": self.request_session
+                    .chunk_request_provenance[chunk_cache_path][
+                        "request_identity_sha256"
+                    ],
+                    "result_prompt_sha256": self.request_session.chunk_request_provenance[
+                        chunk_cache_path
+                    ]["prompt_sha256"],
+                    "active_prompt_sha256": self.request_session.chunk_request_provenance[
+                        chunk_cache_path
+                    ]["prompt_sha256"],
                     "artifact_sha256": hashlib.sha256(
                         normalized_chunk.encode("utf-8")
                     ).hexdigest(),
+                    "prompt_change_history": [],
                 },
             )
             chunk_root = ET.fromstring(normalized_chunk)

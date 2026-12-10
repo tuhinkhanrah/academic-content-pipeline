@@ -88,29 +88,60 @@ def _range(value: Any) -> range:
 def validate_paper(policy: dict[str, Any], markdown: str) -> None:
     if policy["identity"].casefold() not in markdown[:2000].casefold():
         raise ValueError("Grading policy paper identity is not present in the OCR.")
-    if not re.search(rf"(?i)creation\s+date\s*:?\s*\|?\s*{policy['year']}[-/]\d{{1,2}}[-/]\d{{1,2}}\b", markdown[:2000]):
+    header = markdown[:2000].replace("**", "")
+    if not re.search(rf"(?i)creation\s+date\s*:?\s*\|?\s*{policy['year']}[-/]\d{{1,2}}[-/]\d{{1,2}}\b", header):
         raise ValueError("Grading policy year is not supported by an OCR date.")
-    headings = list(re.finditer(r"(?m)^#{1,6}\s+(.+?)\s*$", markdown))
+    expected_headings = {section["heading"].casefold() for section in policy["sections"]}
+    headings = []
+    for line in re.finditer(r"(?m)^([^\n]+)$", markdown):
+        text = line.group(1).strip()
+        title = re.sub(r"^#{1,6}\s+", "", text).strip().strip("*").strip()
+        if title.casefold() in expected_headings:
+            headings.append((title, line.start(), line.end()))
     for section in policy["sections"]:
-        matches = [i for i, heading in enumerate(headings)
-                   if heading.group(1).strip().casefold() == section["heading"].casefold()]
+        matches = [i for i, (heading, _, _) in enumerate(headings)
+                   if heading.casefold() == section["heading"].casefold()]
         if len(matches) != 1:
             raise ValueError(f"Missing or ambiguous OCR heading: {section['heading']}")
         index = matches[0]
-        start = headings[index].end()
-        end = headings[index + 1].start() if index + 1 < len(headings) else len(markdown)
-        text = markdown[start:end]
-        found = [int(value) for value in re.findall(
-            r"(?i)\bQuestion\s+Number\s*:?\s*(?:\*\*)?\s*:?\s*(\d+)", text
-        )]
+        start = headings[index][2]
+        end = headings[index + 1][1] if index + 1 < len(headings) else len(markdown)
+        text = markdown[start:end].replace("**", "")
+        found: dict[int, list[str | None]] = {}
+        for match in re.finditer(
+            r"(?i)\bQuestion\s+Number\s*:?\s*(?:\*\*)?\s*:?\s*(\d+)"
+            r"(?:[ \t]+Question\s+Id\s*:\s*(\d+))?", text
+        ):
+            found.setdefault(int(match.group(1)), []).append(match.group(2))
         expected = list(_range(section["questions"]))
-        if sorted(found) != expected:
+        if sorted(found) != expected or any(
+            len(ids) > 2 or (len(ids) == 2 and (None in ids or ids[0] != ids[1]))
+            for ids in found.values()
+        ):
             raise ValueError(f"OCR question numbers do not match policy scope {section['heading']}.")
+        ids = [ids[0] for ids in found.values() if ids[0] is not None]
+        if len(ids) != len(set(ids)):
+            raise ValueError(f"OCR question IDs are repeated within policy scope {section['heading']}.")
+
+
+def _normalize_simple_scheme(scheme: str) -> str:
+    match = re.fullmatch(
+        r"(?i)\s*correct\s+marks?\s*:\s*([+]?\d+(?:\.\d+)?)"
+        r"\s*[,;]?\s*wrong\s+marks?\s*:\s*(-?\d+(?:\.\d+)?)\s*\.?\s*",
+        scheme,
+    )
+    if match:
+        return f"correct {match.group(1)}, incorrect {-abs(float(match.group(2))):g}"
+    return scheme
 
 
 def _simple_scheme(scheme: str) -> bool:
     part = r"(?:correct|incorrect|unanswered)\s*[:=]?\s*[+-]?\d+(?:\.\d+)?"
-    return bool(re.fullmatch(rf"(?i)\s*{part}(?:\s*[,;]\s*{part})*\.?\s*", scheme))
+    format_prefix = r"(?:(?:single-choice options(?: or numerical)?|numerical)\s*:\s*)?"
+    return bool(re.fullmatch(
+        rf"(?i)\s*{format_prefix}{part}(?:\s*[,;]\s*{part})*\.?\s*",
+        _normalize_simple_scheme(scheme),
+    ))
 
 
 def _paper_marks(scheme: str, evidence: list[str] | None) -> dict[str, float] | None:
@@ -120,11 +151,19 @@ def _paper_marks(scheme: str, evidence: list[str] | None) -> dict[str, float] | 
     source = " ".join(evidence or [])
     names = {"correct": "correct|full", "incorrect": "incorrect|wrong|negative",
              "unanswered": "unanswered|blank"}
-    for match in re.finditer(r"(?i)\b(correct|incorrect|unanswered)\s*[:=]?\s*([+-]?\d+(?:\.\d+)?)", scheme):
+    for match in re.finditer(r"(?i)\b(correct|incorrect|unanswered)\s*[:=]?\s*([+-]?\d+(?:\.\d+)?)",
+                             _normalize_simple_scheme(scheme)):
         field, value = match.group(1).lower(), float(match.group(2))
-        pattern = rf"(?i)\b(?:{names[field]})\b(?:\s+(?:answer|answers|marks?))?\s*[:=]?\s*([+-]?\d+(?:\.\d+)?)"
+        pattern = rf"(?i)\b({names[field]})\b(?:\s+(answer|answers|marks?))?\s*[:=]?\s*([+-]?\d+(?:\.\d+)?)"
         source_match = re.search(pattern, source.replace("−", "-"))
-        if field in result or not source_match or float(source_match.group(1)) != value:
+        if field in result or not source_match:
+            return None
+        source_value = source_match.group(3)
+        if (field == "incorrect" and source_match.group(1).lower() == "wrong"
+                and (source_match.group(2) or "").lower() in {"mark", "marks"}
+                and not source_value.startswith(("+", "-"))):
+            source_value = "-" + source_value
+        if float(source_value) != value:
             return None
         result[field] = value
     return result or None

@@ -898,6 +898,81 @@ class ChapterSourceTests(unittest.TestCase):
             self.assertIn("First revision", requests[3]["contents"].text)
             self.assertIn("wrong answer", requests[3]["contents"].text)
 
+    def test_tutorial_review_prompt_change_is_opt_in_and_keeps_checkpoint_provenance(self):
+        from academic_content_pipeline.content_processors import TutorialGenerator
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "unit.yaml"
+            source.write_text(SYLLABUS, encoding="utf-8")
+            html = root / "unit.html"
+            original = tutorial_html()
+            q0_base = (
+                'data-tutorial-id="q0" data-tutorial-language="english" data-syllabus-items="1">'
+                '<p>Question</p><p data-tutorial-part="answer">A</p>'
+                '<p data-tutorial-part="solution">Reasoning</p>'
+            )
+            q0_first = q0_base.replace("Reasoning", "First revision", 1)
+            q0_final = q0_base.replace("Reasoning", "Final revision", 1)
+            first = original.replace(q0_base, q0_first, 1)
+            final = original.replace(q0_base, q0_final, 1)
+            html.write_text(original, encoding="utf-8")
+            finding = '{"findings":[{"location":"q1","issue":"wrong answer"}]}'
+            responses = [
+                finding,
+                json.dumps(
+                    {"edits": [{"old": q0_base, "new": q0_first}]}
+                ),
+                finding,
+            ]
+
+            def generate(**_kwargs):
+                return responses.pop(0)
+
+            generator = TutorialGenerator(
+                communicator=SimpleNamespace(generate=generate),
+                fix_tutorial=True,
+            )
+            with self.assertRaisesRegex(ValueError, "findings unchanged"):
+                generator.fix_existing_html(source, html)
+            checkpoint = next(
+                (root / ".tmp" / ".reviews").glob("*.resume.json")
+            )
+            with patch.object(
+                generator,
+                "_build_review_instruction",
+                return_value="changed review system prompt",
+            ):
+                with self.assertRaisesRegex(ValueError, "does not match"):
+                    generator.fix_existing_html(
+                        source, html, resume_review=checkpoint
+                    )
+
+                generator.allow_prompt_changes = True
+                responses.extend([
+                    json.dumps(
+                        {
+                            "edits": [
+                                {
+                                    "old": "First revision",
+                                    "new": "Final revision",
+                                }
+                            ]
+                        }
+                    ),
+                    '{"findings":[]}',
+                ])
+                generator.fix_existing_html(
+                    source, html, resume_review=checkpoint
+                )
+            saved_checkpoint = json.loads(checkpoint.read_text(encoding="utf-8"))
+            self.assertEqual(len(saved_checkpoint["prompt_change_history"]), 1)
+            self.assertNotEqual(
+                saved_checkpoint["prompt_change_history"][0]["old_prompts"],
+                saved_checkpoint["prompt_change_history"][0]["new_prompts"],
+            )
+            self.assertEqual(html.read_text(encoding="utf-8"), final)
+
     def test_invalid_tutorial_math_is_saved_before_rendering_for_markdown(self):
         from academic_content_pipeline.content_processors import TutorialGenerator
 

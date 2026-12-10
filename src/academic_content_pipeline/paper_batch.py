@@ -27,8 +27,12 @@ from .chapter_generation import (
 )
 from .processors.shared import build_generated_output_stem
 from .moodle_categories import set_moodle_category
-from .pipeline_utils import configuration_differences
+from .pipeline_utils import configuration_differences, format_moodle_xml
 from .prompt_sections import PROMPT_ROOT, prompt_fingerprints
+from .prompt_change_provenance import (
+    prompt_change_event,
+    prompt_only_configuration_change,
+)
 from .prompt_paths import canonical_prompt_path, legacy_prompt_paths_in_text
 from .reference_paper import (
     REFERENCE_BATCH_SIZE, analysis_communicator_for_comparison, analysis_communicator_identity, prepare_reference,
@@ -1355,6 +1359,23 @@ class PaperBatchRunner:
                 else None
             )
             current_configuration = self._checkpoint_configuration_for_resume(current_configuration)
+            prompt_only_change = bool(
+                getattr(self.generator, "allow_prompt_changes", False)
+                and prompt_only_configuration_change(
+                    saved_compatible_configuration,
+                    current_configuration,
+                )
+                and isinstance(saved_configuration, dict)
+                and saved_configuration.get("model_name")
+                == configuration.get("model_name")
+                and saved_configuration.get("agent_name")
+                == configuration.get("agent_name")
+                and saved_configuration.get("communicator")
+                == configuration.get("communicator")
+                and saved_configuration.get("analysis_communicator")
+                == configuration.get("analysis_communicator")
+                and saved_test_count == test_count
+            )
             if saved_compatible_configuration is not None:
                 self._normalize_legacy_spec_fingerprints(
                     saved_compatible_configuration, current_configuration
@@ -1369,6 +1390,7 @@ class PaperBatchRunner:
                 or (
                     manifest.get("configuration_sha256") != configuration_sha256
                     and not same_configuration_except_count
+                    and not prompt_only_change
                 )
                 or saved_test_count is None
             )
@@ -1454,6 +1476,44 @@ class PaperBatchRunner:
             items = saved_items + [
                 item for item in items if item["test_index"] > saved_test_count
             ]
+            if prompt_only_change:
+                event = prompt_change_event(
+                    "paper-batch-resume",
+                    normalized_saved_configuration,
+                    configuration,
+                )
+                manifest.setdefault("prompt_change_history", []).append(event)
+                for item in saved_items:
+                    if item.get("status") == "completed":
+                        item.setdefault("prompt_provenance", []).append(
+                            {
+                                "prompt_sha256": event["old_prompts"].get(
+                                    "prompt_sha256"
+                                ),
+                                "source": "saved-before-prompt-change",
+                                "recorded_at": event["recorded_at"],
+                            }
+                        )
+                    for attempt in item.get("attempts", []):
+                        origins = attempt.setdefault("response_provenance", {})
+                        for token, filename in attempt.get("response_files", {}).items():
+                            response_path = state_dir / filename
+                            if origins.get(token) or not response_path.is_file():
+                                continue
+                            origins[token] = [
+                                {
+                                    "prompt_sha256": event["old_prompts"].get(
+                                        "prompt_sha256"
+                                    ),
+                                    "source": "saved-before-prompt-change",
+                                    "response_sha256": _sha256_file(response_path),
+                                    "recorded_at": event["recorded_at"],
+                                }
+                            ]
+                logger.warning(
+                    "Allowing prompt-only batch resume; saved papers and responses "
+                    "retain their original provenance. New results may differ."
+                )
             if (
                 test_count > saved_test_count
                 or manifest.get("configuration_sha256") != configuration_sha256
@@ -1523,6 +1583,9 @@ class PaperBatchRunner:
                 ),
                 profile_path, chapter_titles,
                 analysis_mode=getattr(self.generator, "reference_analysis_mode", "batched"),
+                allow_prompt_changes=getattr(
+                    self.generator, "allow_prompt_changes", False
+                ),
             )
             if reference_fingerprint(reference_paper) != configuration["reference_paper"]:
                 raise ValueError("Reference paper or its images changed during batch preparation.")
@@ -1563,6 +1626,9 @@ class PaperBatchRunner:
                     path, subject_names, analysis_communicator,
                     self.generator.ocr_engine, reference_dir, profile_path, chapter_titles,
                     analysis_mode=getattr(self.generator, "reference_analysis_mode", "batched"),
+                    allow_prompt_changes=getattr(
+                        self.generator, "allow_prompt_changes", False
+                    ),
                     purpose_label=paper_id,
                 )
                 if reference_fingerprint(path) != fingerprint:
@@ -1760,6 +1826,7 @@ class PaperBatchRunner:
                             for unit in paper["generation_units"]
                         },
                         "error": None,
+                        "prompt_sha256": configuration.get("prompt_sha256"),
                     }
                     attempt_list.append(attempt_record)
                     self._write_manifest(manifest_path, manifest)
@@ -1809,6 +1876,30 @@ class PaperBatchRunner:
                         saved_response = response_path.read_text(encoding="utf-8")
                         if saved_response.strip():
                             raw_response = saved_response
+                            response_provenance = attempt_record.setdefault(
+                                "response_provenance", {}
+                            ).setdefault(unit["token"], [])
+                            if not response_provenance:
+                                source_prompt = (
+                                    manifest.get("prompt_change_history", [])[-1]
+                                    .get("old_prompts", {})
+                                    .get("prompt_sha256")
+                                    if manifest.get("prompt_change_history")
+                                    else attempt_record.get("prompt_sha256")
+                                )
+                                response_provenance.append(
+                                    {
+                                        "prompt_sha256": source_prompt,
+                                        "source": "resumed-saved-response",
+                                        "response_sha256": hashlib.sha256(
+                                            saved_response.encode("utf-8")
+                                        ).hexdigest(),
+                                        "recorded_at": __import__("datetime")
+                                        .datetime.now()
+                                        .astimezone()
+                                        .isoformat(),
+                                    }
+                                )
                     if raw_response is None and not new_request_started:
                         attempts_this_run += 1
                         new_request_started = True
@@ -1896,7 +1987,54 @@ class PaperBatchRunner:
                             raw_response_path=response_path,
                             raw_response_override=raw_response,
                         )
+                        if raw_response is None and response_path.is_file():
+                            generated_response = response_path.read_text(
+                                encoding="utf-8"
+                            )
+                            attempt_record.setdefault(
+                                "response_provenance", {}
+                            ).setdefault(unit["token"], []).append(
+                                {
+                                    "prompt_sha256": configuration.get(
+                                        "prompt_sha256"
+                                    ),
+                                    "source": "new-response",
+                                    "response_sha256": hashlib.sha256(
+                                        generated_response.encode("utf-8")
+                                    ).hexdigest(),
+                                    "recorded_at": __import__("datetime")
+                                    .datetime.now()
+                                    .astimezone()
+                                    .isoformat(),
+                                }
+                            )
+                            item.setdefault("prompt_provenance", []).append(
+                                {
+                                    "prompt_sha256": configuration.get(
+                                        "prompt_sha256"
+                                    ),
+                                    "source": "new-generation-attempt",
+                                    "attempt": attempt_record["attempt"],
+                                    "recorded_at": __import__("datetime")
+                                    .datetime.now()
+                                    .astimezone()
+                                    .isoformat(),
+                                }
+                            )
+                            self._write_manifest(manifest_path, manifest)
                     except Exception as exc:
+                        if raw_response is None and response_path.is_file():
+                            attempt_record.setdefault(
+                                "response_provenance", {}
+                            ).setdefault(unit["token"], []).append(
+                                {
+                                    "prompt_sha256": configuration.get("prompt_sha256"),
+                                    "source": "new-response",
+                                    "response_sha256": _sha256_file(response_path),
+                                    "recorded_at": __import__("datetime").datetime.now()
+                                    .astimezone().isoformat(),
+                                }
+                            )
                         if (
                             isinstance(exc, ValueError)
                             and isinstance(exc.__cause__, ExpatError)
@@ -2068,7 +2206,7 @@ class PaperBatchRunner:
                         f"{category_path}/test_{item['test_index']:03d}/{item['paper_id']}",
                     )
                 candidate_checkpoint = state_dir / candidate_name
-                _write_text_atomically(candidate_checkpoint, candidate_xml)
+                _write_text_atomically(candidate_checkpoint, format_moodle_xml(candidate_xml))
                 item["candidate_file"] = candidate_name
                 item["candidate_sha256"] = _sha256_file(candidate_checkpoint)
                 item["question_fingerprints"] = current_fingerprints
